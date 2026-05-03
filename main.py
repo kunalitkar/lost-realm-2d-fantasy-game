@@ -1,299 +1,385 @@
+"""
+Lost Realm - clean core rebuild.
+
+Architecture:
+    Animation  - holds frames + plays them on a fixed timer
+    Player     - movement, gravity, AABB collision, animation state machine
+    TileMap    - grid-based level with culled rendering
+    Camera     - smooth follow, clamped to level bounds
+    Game       - main loop, wires everything together
+
+Design rules followed:
+    - Collision uses separated-axis AABB (move X, resolve X; move Y, resolve Y).
+      This is what eliminates the jitter / shaking on tiles.
+    - Animation only resets frame index when the *state* changes,
+      so flicker between idle <-> run is impossible.
+    - Update and draw are kept separate.
+    - Camera offset is applied once per frame in draw().
+"""
+
 import pygame
 import sys
+import os
 
-pygame.init()
-WIDTH, HEIGHT = 800, 600
-screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("Lost Realm")
-clock = pygame.time.Clock()
+# ------------------------------------------------------------------ #
+#  CONFIG                                                            #
+# ------------------------------------------------------------------ #
+WIDTH, HEIGHT = 960, 640
+FPS           = 60
 
-GROUND_Y = 500
-PLAYER_HITBOX_HEIGHT = 65
-GRAVITY = 0.5
-JUMP_STRENGTH = -10
-SPEED = 5
+TILE_SIZE     = 32          # display size of one tile
+GRAVITY       = 0.6
+JUMP_STRENGTH = -12
+MOVE_SPEED    = 4
+MAX_FALL      = 14          # must stay < TILE_SIZE to prevent tunnelling
 
-font_large = pygame.font.SysFont(None, 72)
-font_small = pygame.font.SysFont(None, 36)
+PLAYER_W, PLAYER_H = 28, 56     # hitbox - independent of sprite size
+SPRITE_W, SPRITE_H = 96, 96     # what we draw (bigger than hitbox, centered on it)
+
+ASSETS = "assets"
 
 
-def load_animation_auto(path, frame_count, size=(60, 80)):
+# ------------------------------------------------------------------ #
+#  ANIMATION                                                         #
+# ------------------------------------------------------------------ #
+class Animation:
+    """Holds a list of frames and advances them on a fixed timer."""
+
+    def __init__(self, frames, frame_duration_ms=100, loop=True):
+        self.frames   = frames
+        self.duration = frame_duration_ms
+        self.loop     = loop
+        self.index    = 0
+        self.timer    = 0
+        self.done     = False
+
+    def reset(self):
+        self.index = 0
+        self.timer = 0
+        self.done  = False
+
+    def update(self, dt_ms):
+        if self.done:
+            return
+        self.timer += dt_ms
+        while self.timer >= self.duration:
+            self.timer -= self.duration
+            self.index += 1
+            if self.index >= len(self.frames):
+                if self.loop:
+                    self.index = 0
+                else:
+                    self.index = len(self.frames) - 1
+                    self.done  = True
+                    break
+
+    def image(self):
+        return self.frames[self.index]
+
+
+def load_strip(path, frame_w, frame_h, scale_to):
+    """Slice a horizontal sprite sheet into a list of scaled frames."""
     sheet = pygame.image.load(path).convert_alpha()
-    frame_width = sheet.get_width() // frame_count
-    frames = []
-    for i in range(frame_count):
-        frame = sheet.subsurface(pygame.Rect(i * frame_width, 0, frame_width, sheet.get_height()))
-        frames.append(pygame.transform.scale(frame, size))
-    return frames
+    n     = sheet.get_width() // frame_w
+    out   = []
+    for i in range(n):
+        sub = sheet.subsurface(pygame.Rect(i * frame_w, 0, frame_w, frame_h))
+        out.append(pygame.transform.scale(sub, scale_to))
+    return out
 
 
-# Player animations  (frame counts derived from sprite sheet widths / 128)
-player_idle_frames   = load_animation_auto("assets/Player/Idle.png", 6)
-player_run_frames    = load_animation_auto("assets/Player/Run.png", 8)
-player_jump_frames   = load_animation_auto("assets/Player/Jump.png", 12)
-player_attack_frames = load_animation_auto("assets/Player/Attack_1.png", 6)
+# ------------------------------------------------------------------ #
+#  PLAYER                                                            #
+# ------------------------------------------------------------------ #
+class Player:
+    # animation states
+    IDLE, WALK, JUMP, ATTACK = "idle", "walk", "jump", "attack"
 
-# Knight_1 enemy animations
-ENEMY_SIZE = (80, 105)
-enemy_idle_frames   = load_animation_auto("assets/Knight_1/Idle.png", 4, ENEMY_SIZE)
-enemy_walk_frames   = load_animation_auto("assets/Knight_1/Walk.png", 8, ENEMY_SIZE)
-enemy_attack_frames = load_animation_auto("assets/Knight_1/Attack 1.png", 5, ENEMY_SIZE)
-enemy_hurt_frames   = load_animation_auto("assets/Knight_1/Hurt.png", 2, ENEMY_SIZE)
-enemy_dead_frames   = load_animation_auto("assets/Knight_1/Dead.png", 6, ENEMY_SIZE)
+    def __init__(self, x, y):
+        # hitbox - the only rect physics uses
+        self.rect = pygame.Rect(x, y, PLAYER_W, PLAYER_H)
 
-# --- Game states ---
-STATE_PLAYING   = "playing"
-STATE_GAME_OVER = "game_over"
-STATE_WIN       = "win"
+        self.vx = 0.0
+        self.vy = 0.0
+        self.on_ground = False
+        self.facing_right = True
 
-state = STATE_PLAYING
+        size = (SPRITE_W, SPRITE_H)
+        self.anims = {
+            self.IDLE:   Animation(load_strip(f"{ASSETS}/Player/Idle.png",     128, 128, size), 100),
+            self.WALK:   Animation(load_strip(f"{ASSETS}/Player/Walk.png",     128, 128, size),  80),
+            self.JUMP:   Animation(load_strip(f"{ASSETS}/Player/Jump.png",     128, 128, size),  80, loop=False),
+            self.ATTACK: Animation(load_strip(f"{ASSETS}/Player/Attack_1.png", 128, 128, size),  70, loop=False),
+        }
+        self.state = self.IDLE
+        self.attacking = False
 
+    # ---------- state machine ----------
+    def set_state(self, new_state):
+        """Change anim state ONLY if it's actually different. Prevents flicker."""
+        if self.state == new_state:
+            return
+        self.state = new_state
+        self.anims[new_state].reset()
 
-def reset_game():
-    return dict(
-        # Player
-        px=100, py=GROUND_Y - PLAYER_HITBOX_HEIGHT,
-        pvel_x=0, pvel_y=0,
-        pon_ground=False, pfacing_right=True,
-        phealth=100,
-        panim="idle", pframe=0.0,
-        pattacking=False, pattack_timer=0,
-        pattack_cooldown=0, phit_registered=False,
-
-        # Enemy
-        ex=500, ey=GROUND_Y - (ENEMY_SIZE[1] - 10),
-        ehealth=100,
-        efacing_right=False,
-        eanim="idle", eframe=0.0,
-        eattacking=False, eattack_timer=0,
-        eattack_cooldown=0,
-        ehurt_timer=0,
-        edead=False, edead_done=False,
-        ehit_dealt=False,
-    )
-
-
-g = reset_game()
-
-running = True
-while running:
-    screen.fill((135, 206, 235))
-
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_r and state != STATE_PLAYING:
-                state = STATE_PLAYING
-                g = reset_game()
-
-    keys = pygame.key.get_pressed()
-
-    # ------------------------------------------------------------------ #
-    #  GAMEPLAY                                                            #
-    # ------------------------------------------------------------------ #
-    if state == STATE_PLAYING:
-
-        # -- Player input --
-        g["pvel_x"] = 0
-        if keys[pygame.K_a]:
-            g["pvel_x"] = -SPEED
-            g["pfacing_right"] = False
-        if keys[pygame.K_d]:
-            g["pvel_x"] = SPEED
-            g["pfacing_right"] = True
-        if keys[pygame.K_w] and g["pon_ground"]:
-            g["pvel_y"] = JUMP_STRENGTH
-        if keys[pygame.K_x] and g["pattack_cooldown"] == 0 and not g["pattacking"]:
-            g["pattacking"] = True
-            g["pattack_timer"] = 10
-            g["pattack_cooldown"] = 20
-            g["pframe"] = 0.0
-
-        # -- Player physics --
-        g["pvel_y"] += GRAVITY
-        g["px"] += g["pvel_x"]
-        g["py"] += g["pvel_y"]
-        g["px"] = max(0, min(g["px"], WIDTH - 50))
-
-        if g["py"] + PLAYER_HITBOX_HEIGHT >= GROUND_Y:
-            g["py"] = GROUND_Y - PLAYER_HITBOX_HEIGHT
-            g["pvel_y"] = 0
-            g["pon_ground"] = True
-        else:
-            g["pon_ground"] = False
-
-        if g["pattack_cooldown"] > 0:
-            g["pattack_cooldown"] -= 1
-        if g["pattacking"]:
-            g["pattack_timer"] -= 1
-            if g["pattack_timer"] <= 0:
-                g["pattacking"] = False
-                g["phit_registered"] = False
-
-        # -- Player animation state --
-        if g["pattacking"]:
-            g["panim"] = "attack"
-        elif not g["pon_ground"]:
-            g["panim"] = "jump"
-        elif g["pvel_x"] != 0:
-            g["panim"] = "run"
-        else:
-            g["panim"] = "idle"
-
-        # -- Enemy AI --
-        if not g["edead"]:
-            dx = g["px"] - g["ex"]
-            g["efacing_right"] = dx > 0
-
-            attack_range = 30
-            if g["eattack_cooldown"] > 0:
-                g["eattack_cooldown"] -= 1
-            if g["ehurt_timer"] > 0:
-                g["ehurt_timer"] -= 1
-
-            if g["eattacking"]:
-                g["eattack_timer"] -= 1
-                if g["eattack_timer"] <= 0:
-                    g["eattacking"] = False
-                    g["ehit_dealt"] = False
-            elif g["ehurt_timer"] == 0:
-                if abs(dx) < attack_range and g["eattack_cooldown"] == 0:
-                    # Start attack
-                    g["eattacking"] = True
-                    g["eattack_timer"] = 25
-                    g["eattack_cooldown"] = 70
-                    g["eframe"] = 0.0
-                    g["ehit_dealt"] = False
-                elif abs(dx) >= attack_range:
-                    # Chase
-                    g["ex"] += 2 if dx > 0 else -2
-
-        # -- Enemy animation state --
-        if g["edead"]:
-            g["eanim"] = "dead"
-        elif g["ehurt_timer"] > 0:
-            g["eanim"] = "hurt"
-        elif g["eattacking"]:
-            g["eanim"] = "attack"
-        elif abs(g["px"] - g["ex"]) >= 30:
-            g["eanim"] = "walk"
-        else:
-            g["eanim"] = "idle"
-
-        # -- Hitboxes --
-        player_rect = pygame.Rect(g["px"], g["py"], 50, PLAYER_HITBOX_HEIGHT)
-        enemy_rect  = pygame.Rect(g["ex"], g["ey"] + 20, 70, PLAYER_HITBOX_HEIGHT)
-
-        # Player attack hits enemy
-        if g["pattacking"]:
-            if g["pfacing_right"]:
-                attack_rect = pygame.Rect(g["px"] + 50, g["py"] + 10, 40, 60)
+    def pick_state(self):
+        # attack is non-interruptible until its animation finishes
+        if self.attacking:
+            if self.anims[self.ATTACK].done:
+                self.attacking = False
             else:
-                attack_rect = pygame.Rect(g["px"] - 40, g["py"] + 10, 40, 60)
-
-            if attack_rect.colliderect(enemy_rect) and not g["phit_registered"] and not g["edead"]:
-                g["ehealth"] -= 10
-                g["phit_registered"] = True
-                g["ehurt_timer"] = 12
-                if g["ehealth"] <= 0:
-                    g["edead"] = True
-                    g["eframe"] = 0.0
-
-            pygame.draw.rect(screen, (255, 255, 0), attack_rect, 2)
-
-        # Enemy attack hits player (damage lands at midpoint of attack animation)
-        if g["eattacking"] and not g["ehit_dealt"] and g["eattack_timer"] <= 12:
-            if enemy_rect.colliderect(player_rect):
-                g["phealth"] -= 15
-                g["ehit_dealt"] = True
-
-        # -- State transitions --
-        if g["phealth"] <= 0:
-            state = STATE_GAME_OVER
-        elif g["edead"] and g["edead_done"]:
-            state = STATE_WIN
-
-    # ------------------------------------------------------------------ #
-    #  DRAW                                                                #
-    # ------------------------------------------------------------------ #
-
-    # Ground
-    pygame.draw.rect(screen, (100, 50, 20), (0, GROUND_Y, WIDTH, HEIGHT - GROUND_Y))
-
-    # -- Animate & draw enemy --
-    enemy_anim_map = {
-        "idle":   (enemy_idle_frames,   0.10),
-        "walk":   (enemy_walk_frames,   0.15),
-        "attack": (enemy_attack_frames, 0.22),
-        "hurt":   (enemy_hurt_frames,   0.20),
-        "dead":   (enemy_dead_frames,   0.10),
-    }
-    eframes, espd = enemy_anim_map[g["eanim"]]
-    g["eframe"] += espd
-    if g["eanim"] == "dead":
-        if g["eframe"] >= len(eframes):
-            g["eframe"] = float(len(eframes) - 1)
-            g["edead_done"] = True
-    else:
-        if g["eframe"] >= len(eframes):
-            g["eframe"] = 0.0
-
-    eimg = eframes[int(g["eframe"])]
-    if not g["efacing_right"]:
-        eimg = pygame.transform.flip(eimg, True, False)
-    screen.blit(eimg, (g["ex"], g["ey"] - 10))
-
-    # Enemy health bar (hidden once dead) — centered above sprite, clear gap
-    if not g["edead"]:
-        bar_w = 70
-        bx = g["ex"] + ENEMY_SIZE[0] // 2 - bar_w // 2 + 18
-        by = g["ey"] - 10 + 8
-        pygame.draw.rect(screen, (60, 0, 0),     (bx, by, bar_w, 8))
-        pygame.draw.rect(screen, (200, 50, 50),  (bx, by, max(0, int(g["ehealth"] * bar_w / 100)), 8))
-        pygame.draw.rect(screen, (255, 255, 255),(bx, by, bar_w, 8), 1)
-
-    # -- Animate & draw player --
-    player_anim_map = {
-        "idle":   (player_idle_frames,   0.15),
-        "run":    (player_run_frames,    0.15),
-        "jump":   (player_jump_frames,   0.15),
-        "attack": (player_attack_frames, 0.22),
-    }
-    pframes, pspd = player_anim_map[g["panim"]]
-    g["pframe"] += pspd
-    if g["pframe"] >= len(pframes):
-        g["pframe"] = 0.0
-
-    pimg = pframes[int(g["pframe"])]
-    if not g["pfacing_right"]:
-        pimg = pygame.transform.flip(pimg, True, False)
-    screen.blit(pimg, (g["px"], g["py"] - 10))
-
-    # Player health bar
-    pygame.draw.rect(screen, (60, 0, 0),      (20, 20, 200, 20))
-    pygame.draw.rect(screen, (0, 200, 0),     (20, 20, max(0, int(g["phealth"] * 2)), 20))
-    pygame.draw.rect(screen, (255, 255, 255), (20, 20, 200, 20), 2)
-    screen.blit(font_small.render("HP", True, (255, 255, 255)), (20, 44))
-
-    # ------------------------------------------------------------------ #
-    #  OVERLAYS                                                            #
-    # ------------------------------------------------------------------ #
-    if state in (STATE_GAME_OVER, STATE_WIN):
-        overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 160))
-        screen.blit(overlay, (0, 0))
-
-        if state == STATE_GAME_OVER:
-            title = font_large.render("GAME OVER", True, (255, 80, 80))
+                return  # keep ATTACK
+        if not self.on_ground:
+            self.set_state(self.JUMP)
+        elif abs(self.vx) > 0.1:
+            self.set_state(self.WALK)
         else:
-            title = font_large.render("YOU WIN!", True, (80, 255, 80))
-        sub = font_small.render("Press R to play again", True, (200, 200, 200))
-        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, HEIGHT // 2 - 60))
-        screen.blit(sub,   (WIDTH // 2 - sub.get_width()   // 2, HEIGHT // 2 + 10))
+            self.set_state(self.IDLE)
 
-    pygame.display.update()
-    clock.tick(60)
+    def start_attack(self):
+        if not self.attacking:
+            self.attacking = True
+            self.set_state(self.ATTACK)
 
-pygame.quit()
-sys.exit()
+    def jump(self):
+        if self.on_ground:
+            self.vy = JUMP_STRENGTH
+            self.on_ground = False
+
+    # ---------- physics ----------
+    def update(self, dt_ms, keys, tilemap):
+        # horizontal input
+        self.vx = 0
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+            self.vx = -MOVE_SPEED
+            self.facing_right = False
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+            self.vx = MOVE_SPEED
+            self.facing_right = True
+
+        # gravity
+        self.vy += GRAVITY
+        if self.vy > MAX_FALL:
+            self.vy = MAX_FALL
+
+        # --- separated-axis collision: X then Y ---
+        self.rect.x += int(self.vx)
+        self._resolve_axis(tilemap, axis_x=True)
+
+        self.rect.y += int(self.vy) if self.vy <= 0 else max(1, int(self.vy))
+        self.on_ground = False
+        self._resolve_axis(tilemap, axis_x=False)
+
+        self.pick_state()
+        self.anims[self.state].update(dt_ms)
+
+    def _resolve_axis(self, tilemap, axis_x):
+        """Push the player out of any solid tile it overlaps along one axis."""
+        for tile_rect in tilemap.solid_rects_around(self.rect):
+            if not self.rect.colliderect(tile_rect):
+                continue
+            if axis_x:
+                if self.vx > 0:
+                    self.rect.right = tile_rect.left
+                elif self.vx < 0:
+                    self.rect.left = tile_rect.right
+                self.vx = 0
+            else:
+                if self.vy > 0:
+                    self.rect.bottom = tile_rect.top
+                    self.on_ground = True
+                elif self.vy < 0:
+                    self.rect.top = tile_rect.bottom
+                self.vy = 0
+
+    # ---------- draw ----------
+    def draw(self, surf, camera):
+        img = self.anims[self.state].image()
+        if not self.facing_right:
+            img = pygame.transform.flip(img, True, False)
+        # center sprite on hitbox (sprite is bigger than hitbox)
+        # int() the camera so player rounds the same way the tiles do — no shimmer.
+        draw_x = self.rect.centerx - SPRITE_W // 2 - int(camera.x)
+        draw_y = self.rect.bottom  - SPRITE_H      - int(camera.y) + 4
+        surf.blit(img, (draw_x, draw_y))
+
+
+# ------------------------------------------------------------------ #
+#  TILEMAP                                                           #
+# ------------------------------------------------------------------ #
+# Tile IDs:
+#   0  = empty
+#   1  = grass
+#   2  = stone
+TILE_SOURCES = {
+    1: f"{ASSETS}/tiles/grass/0.png",
+    2: f"{ASSETS}/tiles/stone/0.png",
+}
+
+
+class TileMap:
+    def __init__(self, grid):
+        """grid is a 2D list of ints. grid[row][col]."""
+        self.grid = grid
+        self.rows = len(grid)
+        self.cols = len(grid[0])
+        self.pixel_w = self.cols * TILE_SIZE
+        self.pixel_h = self.rows * TILE_SIZE
+
+        # load and scale tile images once
+        self.images = {}
+        for tid, path in TILE_SOURCES.items():
+            img = pygame.image.load(path).convert_alpha()
+            self.images[tid] = pygame.transform.scale(img, (TILE_SIZE, TILE_SIZE))
+
+    def is_solid(self, col, row):
+        if 0 <= col < self.cols and 0 <= row < self.rows:
+            return self.grid[row][col] != 0
+        return False
+
+    def solid_rects_around(self, rect):
+        """Yield rects of solid tiles in the small region near `rect`.
+        This keeps collision O(1) regardless of map size."""
+        c1 = rect.left   // TILE_SIZE - 1
+        c2 = rect.right  // TILE_SIZE + 1
+        r1 = rect.top    // TILE_SIZE - 1
+        r2 = rect.bottom // TILE_SIZE + 1
+        for r in range(r1, r2 + 1):
+            for c in range(c1, c2 + 1):
+                if self.is_solid(c, r):
+                    yield pygame.Rect(c * TILE_SIZE, r * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+
+    def draw(self, surf, camera):
+        # camera culling: only iterate visible tiles
+        cx, cy = int(camera.x), int(camera.y)
+        c1 = max(0, cx // TILE_SIZE)
+        c2 = min(self.cols, (cx + WIDTH)  // TILE_SIZE + 1)
+        r1 = max(0, cy // TILE_SIZE)
+        r2 = min(self.rows, (cy + HEIGHT) // TILE_SIZE + 1)
+        for r in range(r1, r2):
+            for c in range(c1, c2):
+                tid = self.grid[r][c]
+                if tid:
+                    surf.blit(self.images[tid], (c * TILE_SIZE - cx,
+                                                 r * TILE_SIZE - cy))
+
+
+# ------------------------------------------------------------------ #
+#  CAMERA                                                            #
+# ------------------------------------------------------------------ #
+class Camera:
+    """Smooth follow camera. .x and .y are the world-coords of the top-left of the screen."""
+
+    def __init__(self, level_w, level_h, smoothing=0.12):
+        self.x = 0
+        self.y = 0
+        self.level_w = level_w
+        self.level_h = level_h
+        self.smoothing = smoothing
+
+    def update(self, target_rect):
+        # desired top-left so target is centered
+        target_x = target_rect.centerx - WIDTH  // 2
+        target_y = target_rect.centery - HEIGHT // 2
+
+        # smooth lerp
+        self.x += (target_x - self.x) * self.smoothing
+        self.y += (target_y - self.y) * self.smoothing
+
+        # clamp to level bounds
+        self.x = max(0, min(self.x, self.level_w - WIDTH))
+        self.y = max(0, min(self.y, self.level_h - HEIGHT))
+
+
+# ------------------------------------------------------------------ #
+#  LEVEL DATA (small starter level - replace later)                  #
+# ------------------------------------------------------------------ #
+def make_level():
+    """Returns a 2D grid. 0=empty, 1=grass, 2=stone."""
+    cols, rows = 60, 20
+    g = [[0] * cols for _ in range(rows)]
+    # ground
+    for c in range(cols):
+        g[rows - 1][c] = 1
+        g[rows - 2][c] = 2 if c % 7 == 0 else 0  # decorative stone bumps
+    # platforms
+    for c in range(8, 14):  g[14][c] = 1
+    for c in range(18, 22): g[11][c] = 1
+    for c in range(26, 32): g[9][c]  = 1
+    for c in range(36, 42): g[12][c] = 1
+    for c in range(46, 52): g[10][c] = 1
+    return g
+
+
+# ------------------------------------------------------------------ #
+#  GAME                                                              #
+# ------------------------------------------------------------------ #
+class Game:
+    def __init__(self):
+        pygame.init()
+        # SCALED + vsync=1 syncs the buffer flip to the monitor refresh,
+        # which is what eliminates Windows-side stutter on movement.
+        self.screen = pygame.display.set_mode(
+            (WIDTH, HEIGHT), pygame.SCALED, vsync=1
+        )
+        pygame.display.set_caption("Lost Realm")
+        self.clock = pygame.time.Clock()
+        self.font  = pygame.font.SysFont(None, 24)
+
+        # background
+        bg_path = f"{ASSETS}/Objects/2 Background/Day/Background.png"
+        if os.path.exists(bg_path):
+            bg = pygame.image.load(bg_path).convert()
+            self.background = pygame.transform.scale(bg, (WIDTH, HEIGHT))
+        else:
+            self.background = None
+
+        self.tilemap = TileMap(make_level())
+        self.player  = Player(100, 100)
+        self.camera  = Camera(self.tilemap.pixel_w, self.tilemap.pixel_h)
+
+        self.running = True
+
+    def handle_events(self):
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                self.running = False
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    self.running = False
+                elif e.key in (pygame.K_SPACE, pygame.K_w, pygame.K_UP):
+                    self.player.jump()
+                elif e.key in (pygame.K_j, pygame.K_x):
+                    self.player.start_attack()
+
+    def update(self, dt_ms):
+        keys = pygame.key.get_pressed()
+        self.player.update(dt_ms, keys, self.tilemap)
+        self.camera.update(self.player.rect)
+
+    def draw(self):
+        if self.background:
+            self.screen.blit(self.background, (0, 0))
+        else:
+            self.screen.fill((30, 30, 50))
+
+        self.tilemap.draw(self.screen, self.camera)
+        self.player.draw(self.screen, self.camera)
+
+        fps = self.font.render(f"FPS: {int(self.clock.get_fps())}", True, (255, 255, 255))
+        self.screen.blit(fps, (8, 8))
+
+        pygame.display.flip()
+
+    def run(self):
+        while self.running:
+            dt_ms = self.clock.tick(FPS)
+            self.handle_events()
+            self.update(dt_ms)
+            self.draw()
+        pygame.quit()
+        sys.exit()
+
+
+if __name__ == "__main__":
+    Game().run()

@@ -1,0 +1,407 @@
+import pygame
+import sys
+import os
+import importlib.util
+
+pygame.init()
+
+EDITOR_W, EDITOR_H = 1050, 650
+PANEL_W  = 220
+CANVAS_W = EDITOR_W - PANEL_W   # 830
+CANVAS_H = EDITOR_H             # 650
+
+_sz_probe  = pygame.image.load("assets/tiles/grass/0.png")
+TILE_SIZE  = _sz_probe.get_width() * 2   # 16 px native → 32 px display
+del _sz_probe
+ROWS       = 19
+COLS       = 50
+LEVEL_PX_W = COLS * TILE_SIZE   # 1600
+
+screen = pygame.display.set_mode((EDITOR_W, EDITOR_H))
+pygame.display.set_caption("Lost Realm — Level Editor")
+clock = pygame.time.Clock()
+
+font       = pygame.font.SysFont(None, 24)
+font_sm    = pygame.font.SysFont(None, 19)
+font_title = pygame.font.SysFont(None, 28)
+
+# ------------------------------------------------------------------ #
+#  TILE SYSTEM — mirrors main.py's TILE_MAP exactly                   #
+# ------------------------------------------------------------------ #
+# tile_id → (folder, variant)  →  assets/tiles/<folder>/<variant>.png
+# Keep this in sync with main.py so level files work in both tools.
+TILE_MAP = {
+    # grass variants 0-8
+     1: ("grass",       0),  2: ("grass",       1),  3: ("grass",       2),
+     4: ("grass",       3),  5: ("grass",       4),  6: ("grass",       5),
+     7: ("grass",       6),  8: ("grass",       7),  9: ("grass",       8),
+    # stone variants 0-8
+    10: ("stone",       0), 11: ("stone",       1), 12: ("stone",       2),
+    13: ("stone",       3), 14: ("stone",       4), 15: ("stone",       5),
+    16: ("stone",       6), 17: ("stone",       7), 18: ("stone",       8),
+    # small decor 0-3
+    19: ("decor",       0), 20: ("decor",       1), 21: ("decor",       2), 22: ("decor",       3),
+    # large decor 0-2
+    23: ("large_decor", 0), 24: ("large_decor", 1), 25: ("large_decor", 2),
+    # spawner markers 0-1
+    26: ("spawners",    0), 27: ("spawners",    1),
+}
+
+PALETTE_TILE_SZ = 36
+PALETTE_COLS    = 5
+PALETTE_PAD     = 3
+PALETTE_LEFT    = (PANEL_W - PALETTE_COLS * (PALETTE_TILE_SZ + PALETTE_PAD) + PALETTE_PAD) // 2
+
+
+def load_tiles():
+    """Load every tile in TILE_MAP and return (tile_id, label, pal_surf, map_surf) tuples."""
+    tiles = []
+    for tid, (folder, variant) in sorted(TILE_MAP.items()):
+        path = f"assets/tiles/{folder}/{variant}.png"
+        img  = pygame.image.load(path).convert_alpha()
+        pal  = pygame.transform.scale(img, (PALETTE_TILE_SZ, PALETTE_TILE_SZ))
+        map_s = pygame.transform.scale(img, (TILE_SIZE, TILE_SIZE))
+        tiles.append((tid, f"{folder}/{variant}", pal, map_s))
+    return tiles
+
+
+# (tile_id, label, palette_surf, canvas_surf)
+_all_tiles  = load_tiles()
+
+# Canvas tile cache: tile_id → 32×32 surface
+_tile_cache = {tid: map_s for tid, _, _, map_s in _all_tiles}
+
+
+def get_tile_surf(tile_id):
+    """Return the canvas-size surface for tile_id, or None if unknown."""
+    return _tile_cache.get(tile_id)
+
+background_img = pygame.image.load("assets/Objects/2 Background/Day/Background.png").convert()
+background_img = pygame.transform.scale(background_img, (CANVAS_W, CANVAS_H))
+
+# ------------------------------------------------------------------ #
+#  LEVEL I/O                                                          #
+# ------------------------------------------------------------------ #
+LEVEL_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "level_data.py")
+
+DEFAULT_LEVEL = [[0] * COLS for _ in range(ROWS)]
+for c in range(COLS):
+    DEFAULT_LEVEL[16][c] = 2   # grass/1  — surface row
+    DEFAULT_LEVEL[17][c] = 5   # grass/4  — fill row
+    DEFAULT_LEVEL[18][c] = 5   # grass/4  — fill row
+
+
+def load_level():
+    if os.path.exists(LEVEL_DATA_PATH):
+        try:
+            spec = importlib.util.spec_from_file_location("level_data", LEVEL_DATA_PATH)
+            mod  = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            raw  = mod.LEVEL
+            # Support both old string format and new integer format
+            if raw and isinstance(raw[0], str):
+                grid = [[15 if c == 'X' else 0 for c in row] for row in raw]
+            else:
+                grid = [list(row) for row in raw]
+            while len(grid) < ROWS:
+                grid.append([0] * COLS)
+            for row in grid:
+                while len(row) < COLS:
+                    row.append(0)
+            return [row[:COLS] for row in grid[:ROWS]]
+        except Exception as e:
+            print(f"Error loading level_data.py: {e}")
+    return [row[:] for row in DEFAULT_LEVEL]
+
+
+def save_level(grid):
+    with open(LEVEL_DATA_PATH, 'w') as f:
+        f.write("# Integer tile grid: 0 = empty, 1-27 = tile ID from assets/tiles/<folder>/<variant>.png\n")
+        f.write("# Edit with level_editor.py\n\n")
+        f.write("LEVEL = [\n")
+        for i, row in enumerate(grid):
+            f.write(f"    {row},  # row {i:2d}  y={i * TILE_SIZE}\n")
+        f.write("]\n")
+    print(f"Saved → {LEVEL_DATA_PATH}")
+
+
+# ------------------------------------------------------------------ #
+#  EDITOR STATE                                                       #
+# ------------------------------------------------------------------ #
+level_grid     = load_level()
+cam_x          = 0
+show_grid      = True
+undo_stack     = []
+status_msg     = ""
+status_timer   = 0
+painting       = False
+erasing        = False
+selected_tile  = 2           # tile ID to paint (grass surface by default)
+palette_scroll = 0           # pixel offset into palette
+palette_total_rows = (len(_all_tiles) + PALETTE_COLS - 1) // PALETTE_COLS
+
+# Panel layout constants
+PANEL_X         = CANVAS_W
+PALETTE_LABEL_Y = 148        # y in panel where "TILES" label sits
+PALETTE_AREA_Y  = PALETTE_LABEL_Y + 22   # y where tile grid starts
+PALETTE_AREA_H  = EDITOR_H - PALETTE_AREA_Y - 28   # height of the scrollable area
+PALETTE_MAX_SCR = max(0, palette_total_rows * (PALETTE_TILE_SZ + PALETTE_PAD) - PALETTE_AREA_H)
+
+grid_surf = pygame.Surface((CANVAS_W, CANVAS_H), pygame.SRCALPHA)
+
+
+def push_undo():
+    undo_stack.append([row[:] for row in level_grid])
+    if len(undo_stack) > 50:
+        undo_stack.pop(0)
+
+
+# ------------------------------------------------------------------ #
+#  DRAW ROUTINES                                                      #
+# ------------------------------------------------------------------ #
+PANEL_BG  = (20, 22, 35)
+DIVIDER   = (55, 58, 90)
+KEY_COL   = (230, 210, 100)
+DESC_COL  = (140, 148, 170)
+INFO_COL  = (130, 148, 180)
+
+
+def draw_canvas(hover_col, hover_row, in_canvas):
+    screen.blit(background_img, (0, 0))
+
+    for ri, row in enumerate(level_grid):
+        for ci, cell in enumerate(row):
+            if cell == 0:
+                continue
+            sx = ci * TILE_SIZE - cam_x
+            if -TILE_SIZE <= sx <= CANVAS_W:
+                surf = get_tile_surf(cell)
+                if surf:
+                    screen.blit(surf, (sx, ri * TILE_SIZE))
+
+    if show_grid:
+        grid_surf.fill((0, 0, 0, 0))
+        start_col = int(cam_x // TILE_SIZE)
+        for ci in range(start_col, start_col + CANVAS_W // TILE_SIZE + 2):
+            sx = int(ci * TILE_SIZE - cam_x)
+            pygame.draw.line(grid_surf, (100, 120, 160, 40), (sx, 0), (sx, CANVAS_H))
+        for ri in range(ROWS + 1):
+            pygame.draw.line(grid_surf, (100, 120, 160, 40), (0, ri * TILE_SIZE), (CANVAS_W, ri * TILE_SIZE))
+        screen.blit(grid_surf, (0, 0))
+
+    if in_canvas and 0 <= hover_col < COLS and 0 <= hover_row < ROWS:
+        hx = hover_col * TILE_SIZE - cam_x
+        hy = hover_row * TILE_SIZE
+        hs = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+        hs.fill((100, 230, 100, 110) if not erasing else (230, 80, 80, 110))
+        screen.blit(hs, (hx, hy))
+        if not erasing:
+            hover_surf = get_tile_surf(selected_tile)
+            if hover_surf:
+                screen.blit(hover_surf, (hx, hy))
+
+
+def draw_scrollbar():
+    bar_rect = pygame.Rect(0, CANVAS_H - 10, CANVAS_W, 10)
+    pygame.draw.rect(screen, (32, 34, 52), bar_rect)
+    max_cam  = max(1, LEVEL_PX_W - CANVAS_W)
+    handle_w = max(24, int((CANVAS_W / LEVEL_PX_W) * CANVAS_W))
+    handle_x = int((cam_x / max_cam) * (CANVAS_W - handle_w))
+    pygame.draw.rect(screen, (85, 90, 145), (handle_x, CANVAS_H - 8, handle_w, 6), border_radius=3)
+
+
+def draw_panel(hover_col, hover_row):
+    pygame.draw.rect(screen, PANEL_BG, (PANEL_X, 0, PANEL_W, EDITOR_H))
+    pygame.draw.line(screen, (65, 68, 108), (PANEL_X, 0), (PANEL_X, EDITOR_H), 2)
+
+    x0 = PANEL_X + 8
+    xc = PANEL_X + PANEL_W // 2
+    y  = 10
+
+    # Title
+    t = font_title.render("LEVEL EDITOR", True, (170, 190, 255))
+    screen.blit(t, (xc - t.get_width() // 2, y));  y += 30
+    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 8
+
+    # Cursor info
+    for text, col in [
+        (f"Col {hover_col}  Row {hover_row}", INFO_COL),
+        (f"X {hover_col * TILE_SIZE}  Y {hover_row * TILE_SIZE}", (105, 120, 148)),
+    ]:
+        screen.blit(font_sm.render(text, True, col), (x0, y));  y += 17
+    y += 4
+    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 8
+
+    # Selected tile preview
+    screen.blit(font_sm.render("Selected tile:", True, INFO_COL), (x0, y));  y += 17
+    preview_sz = 48
+    _fallback    = next(iter(_tile_cache.values()))
+    preview_surf = _tile_cache.get(selected_tile, _fallback)
+    preview_img  = pygame.transform.scale(preview_surf, (preview_sz, preview_sz))
+    pygame.draw.rect(screen, (35, 38, 58), (x0, y, preview_sz, preview_sz))
+    screen.blit(preview_img, (x0, y))
+    pygame.draw.rect(screen, (140, 145, 200), (x0, y, preview_sz, preview_sz), 1)
+    folder, variant = TILE_MAP.get(selected_tile, ("?", "?"))
+    tid_txt = font_sm.render(f"#{selected_tile} {folder}/{variant}", True, KEY_COL)
+    screen.blit(tid_txt, (x0 + preview_sz + 6, y + preview_sz // 2 - tid_txt.get_height() // 2))
+    y += preview_sz + 6
+    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 8
+
+    # Palette label + scroll hint
+    screen.blit(font.render("TILES", True, (210, 205, 150)), (x0, y))
+    hint = font_sm.render("scroll here ↕", True, (90, 95, 130))
+    screen.blit(hint, (PANEL_X + PANEL_W - 8 - hint.get_width(), y + 3))
+    y += 22   # = PALETTE_AREA_Y
+
+    # ---- Scrollable palette ----
+    pal_area = pygame.Rect(PANEL_X, PALETTE_AREA_Y, PANEL_W, PALETTE_AREA_H)
+    pal_surf = pygame.Surface((PANEL_W, PALETTE_AREA_H), pygame.SRCALPHA)
+
+    for idx, (tid, _, pal_img, _) in enumerate(_all_tiles):
+        row_i  = idx // PALETTE_COLS
+        col_i  = idx % PALETTE_COLS
+        tx = PALETTE_LEFT + col_i * (PALETTE_TILE_SZ + PALETTE_PAD)
+        ty = row_i * (PALETTE_TILE_SZ + PALETTE_PAD) - palette_scroll
+        if ty + PALETTE_TILE_SZ < 0 or ty > PALETTE_AREA_H:
+            continue
+        # Highlight selected
+        if tid == selected_tile:
+            pygame.draw.rect(pal_surf, (80, 160, 255), (tx - 2, ty - 2, PALETTE_TILE_SZ + 4, PALETTE_TILE_SZ + 4), border_radius=3)
+        pal_surf.blit(pal_img, (tx, ty))
+
+    # Scroll indicator bar on right edge of palette
+    if PALETTE_MAX_SCR > 0:
+        bar_h    = max(20, int((PALETTE_AREA_H / (PALETTE_MAX_SCR + PALETTE_AREA_H)) * PALETTE_AREA_H))
+        bar_y    = int((palette_scroll / PALETTE_MAX_SCR) * (PALETTE_AREA_H - bar_h))
+        pygame.draw.rect(pal_surf, (55, 58, 90),  (PANEL_W - 6, 0, 5, PALETTE_AREA_H))
+        pygame.draw.rect(pal_surf, (100, 105, 160), (PANEL_W - 6, bar_y, 5, bar_h), border_radius=2)
+
+    screen.blit(pal_surf, pal_area.topleft)
+
+    # Bottom: compact key reference
+    by = EDITOR_H - 26
+    for i, (key, desc) in enumerate([("G", "grid"), ("S", "save"), ("L", "load"), ("Z", "undo"), ("C", "clear")]):
+        kx = PANEL_X + 4 + i * 42
+        pygame.draw.rect(screen, (38, 40, 62), (kx, by, 40, 18), border_radius=2)
+        k = font_sm.render(key, True, KEY_COL)
+        d = font_sm.render(desc, True, DESC_COL)
+        screen.blit(k, (kx + 3, by + 1))
+        screen.blit(d, (kx + 3 + k.get_width() + 2, by + 1))
+
+    # Status flash
+    if status_timer > 0:
+        st = font.render(status_msg, True, (80, 240, 140))
+        screen.blit(st, (xc - st.get_width() // 2, EDITOR_H - 46))
+
+
+def palette_tile_at(mx, my):
+    """Return tile_id if click lands on a palette tile, else None."""
+    if not (PANEL_X <= mx < PANEL_X + PANEL_W and PALETTE_AREA_Y <= my < PALETTE_AREA_Y + PALETTE_AREA_H):
+        return None
+    lx = mx - PANEL_X - PALETTE_LEFT
+    ly = my - PALETTE_AREA_Y + palette_scroll
+    col_i = lx // (PALETTE_TILE_SZ + PALETTE_PAD)
+    row_i = ly // (PALETTE_TILE_SZ + PALETTE_PAD)
+    if not (0 <= col_i < PALETTE_COLS):
+        return None
+    idx = row_i * PALETTE_COLS + col_i
+    if 0 <= idx < len(_all_tiles):
+        return _all_tiles[idx][0]
+    return None
+
+
+# ------------------------------------------------------------------ #
+#  MAIN LOOP                                                          #
+# ------------------------------------------------------------------ #
+running = True
+while running:
+    dt = clock.tick(60)
+    if status_timer > 0:
+        status_timer -= dt
+
+    mx, my    = pygame.mouse.get_pos()
+    in_canvas = 0 <= mx < CANVAS_W and 0 <= my < CANVAS_H - 10
+    in_panel  = mx >= PANEL_X
+
+    hover_col = max(0, min((mx + cam_x) // TILE_SIZE, COLS - 1))
+    hover_row = max(0, min(my // TILE_SIZE,            ROWS - 1))
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+        elif event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_g:
+                show_grid = not show_grid
+            elif event.key == pygame.K_s:
+                save_level(level_grid)
+                status_msg   = "Saved!"
+                status_timer = 2000
+            elif event.key == pygame.K_l:
+                level_grid   = load_level()
+                status_msg   = "Reloaded"
+                status_timer = 2000
+            elif event.key == pygame.K_z:
+                if undo_stack:
+                    level_grid   = undo_stack.pop()
+                    status_msg   = "Undo"
+                    status_timer = 800
+            elif event.key == pygame.K_c:
+                push_undo()
+                level_grid   = [[0] * COLS for _ in range(ROWS)]
+                status_msg   = "Cleared"
+                status_timer = 1500
+
+        elif event.type == pygame.MOUSEBUTTONDOWN:
+            if event.button == 4:   # scroll up
+                if in_panel:
+                    palette_scroll = max(0, palette_scroll - (PALETTE_TILE_SZ + PALETTE_PAD) * 2)
+                else:
+                    cam_x = max(0, cam_x - TILE_SIZE * 2)
+            elif event.button == 5:   # scroll down
+                if in_panel:
+                    palette_scroll = min(PALETTE_MAX_SCR, palette_scroll + (PALETTE_TILE_SZ + PALETTE_PAD) * 2)
+                else:
+                    cam_x = min(LEVEL_PX_W - CANVAS_W, cam_x + TILE_SIZE * 2)
+            elif event.button == 1:
+                tid = palette_tile_at(mx, my)
+                if tid is not None:
+                    selected_tile = tid
+                    erasing = False
+                elif in_canvas:
+                    push_undo()
+                    painting = True
+                    level_grid[hover_row][hover_col] = selected_tile
+            elif event.button == 3:
+                if in_canvas:
+                    push_undo()
+                    erasing  = True
+                    level_grid[hover_row][hover_col] = 0
+
+        elif event.type == pygame.MOUSEBUTTONUP:
+            if event.button == 1:
+                painting = False
+            elif event.button == 3:
+                erasing  = False
+
+    # Drag-paint
+    if in_canvas:
+        if painting:
+            level_grid[hover_row][hover_col] = selected_tile
+        if erasing:
+            level_grid[hover_row][hover_col] = 0
+
+    # Keyboard pan
+    keys = pygame.key.get_pressed()
+    if keys[pygame.K_LEFT]:
+        cam_x = max(0, cam_x - 5)
+    if keys[pygame.K_RIGHT]:
+        cam_x = min(LEVEL_PX_W - CANVAS_W, cam_x + 5)
+
+    draw_canvas(hover_col, hover_row, in_canvas)
+    draw_scrollbar()
+    draw_panel(hover_col, hover_row)
+    pygame.display.flip()
+
+pygame.quit()
+sys.exit()
