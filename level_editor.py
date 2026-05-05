@@ -10,11 +10,11 @@ PANEL_W  = 220
 CANVAS_W = EDITOR_W - PANEL_W   # 830
 CANVAS_H = EDITOR_H             # 650
 
-_sz_probe  = pygame.image.load("assets/tiles/grass/0.png")
+_sz_probe  = pygame.image.load("assets/tiles/grass/0.jpg")
 TILE_SIZE  = _sz_probe.get_width() * 2   # 16 px native → 32 px display
 del _sz_probe
-ROWS       = 19
-COLS       = 50
+ROWS       = 25
+COLS       = 150
 LEVEL_PX_W = COLS * TILE_SIZE   # 1600
 
 screen = pygame.display.set_mode((EDITOR_W, EDITOR_H))
@@ -57,10 +57,12 @@ def load_tiles():
     """Load every tile in TILE_MAP and return (tile_id, label, pal_surf, map_surf) tuples."""
     tiles = []
     for tid, (folder, variant) in sorted(TILE_MAP.items()):
-        path = f"assets/tiles/{folder}/{variant}.png"
-        img  = pygame.image.load(path).convert_alpha()
+        path = f"assets/tiles/{folder}/{variant}.jpg"
+        img  = pygame.image.load(path).convert()
         pal  = pygame.transform.scale(img, (PALETTE_TILE_SZ, PALETTE_TILE_SZ))
+        pal.set_colorkey((0, 0, 0))
         map_s = pygame.transform.scale(img, (TILE_SIZE, TILE_SIZE))
+        map_s.set_colorkey((0, 0, 0))
         tiles.append((tid, f"{folder}/{variant}", pal, map_s))
     return tiles
 
@@ -86,9 +88,9 @@ LEVEL_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leve
 
 DEFAULT_LEVEL = [[0] * COLS for _ in range(ROWS)]
 for c in range(COLS):
-    DEFAULT_LEVEL[16][c] = 2   # grass/1  — surface row
-    DEFAULT_LEVEL[17][c] = 5   # grass/4  — fill row
-    DEFAULT_LEVEL[18][c] = 5   # grass/4  — fill row
+    DEFAULT_LEVEL[22][c] = 2   # grass/1  — surface row
+    DEFAULT_LEVEL[23][c] = 5   # grass/4  — fill row
+    DEFAULT_LEVEL[24][c] = 5   # grass/4  — fill row
 
 
 def load_level():
@@ -130,6 +132,13 @@ def save_level(grid):
 # ------------------------------------------------------------------ #
 level_grid     = load_level()
 cam_x          = 0
+cam_y = 0   
+
+dragging = False
+drag_start_x = 0
+drag_start_y = 0
+cam_start_x = 0
+cam_start_y = 0
 show_grid      = True
 undo_stack     = []
 status_msg     = ""
@@ -174,10 +183,11 @@ def draw_canvas(hover_col, hover_row, in_canvas):
             if cell == 0:
                 continue
             sx = ci * TILE_SIZE - cam_x
+            sy = ri * TILE_SIZE - cam_y
             if -TILE_SIZE <= sx <= CANVAS_W:
                 surf = get_tile_surf(cell)
                 if surf:
-                    screen.blit(surf, (sx, ri * TILE_SIZE))
+                    screen.blit(surf, (sx,sy))
 
     if show_grid:
         grid_surf.fill((0, 0, 0, 0))
@@ -186,12 +196,12 @@ def draw_canvas(hover_col, hover_row, in_canvas):
             sx = int(ci * TILE_SIZE - cam_x)
             pygame.draw.line(grid_surf, (100, 120, 160, 40), (sx, 0), (sx, CANVAS_H))
         for ri in range(ROWS + 1):
-            pygame.draw.line(grid_surf, (100, 120, 160, 40), (0, ri * TILE_SIZE), (CANVAS_W, ri * TILE_SIZE))
+            pygame.draw.line(grid_surf, (100,120,160,40),(0, ri * TILE_SIZE - cam_y),(CANVAS_W, ri * TILE_SIZE - cam_y))
         screen.blit(grid_surf, (0, 0))
 
     if in_canvas and 0 <= hover_col < COLS and 0 <= hover_row < ROWS:
         hx = hover_col * TILE_SIZE - cam_x
-        hy = hover_row * TILE_SIZE
+        hy = hover_row * TILE_SIZE - cam_y
         hs = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
         hs.fill((100, 230, 100, 110) if not erasing else (230, 80, 80, 110))
         screen.blit(hs, (hx, hy))
@@ -324,7 +334,7 @@ while running:
     in_panel  = mx >= PANEL_X
 
     hover_col = max(0, min((mx + cam_x) // TILE_SIZE, COLS - 1))
-    hover_row = max(0, min(my // TILE_SIZE,            ROWS - 1))
+    hover_row = max(0, min((my + cam_y) // TILE_SIZE, ROWS - 1))
 
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
@@ -357,12 +367,13 @@ while running:
                 if in_panel:
                     palette_scroll = max(0, palette_scroll - (PALETTE_TILE_SZ + PALETTE_PAD) * 2)
                 else:
-                    cam_x = max(0, cam_x - TILE_SIZE * 2)
+                    cam_y = max(0, cam_y - TILE_SIZE * 2)   # 🔥 vertical up
+
             elif event.button == 5:   # scroll down
                 if in_panel:
                     palette_scroll = min(PALETTE_MAX_SCR, palette_scroll + (PALETTE_TILE_SZ + PALETTE_PAD) * 2)
                 else:
-                    cam_x = min(LEVEL_PX_W - CANVAS_W, cam_x + TILE_SIZE * 2)
+                    cam_y = min(ROWS * TILE_SIZE - CANVAS_H, cam_y + TILE_SIZE * 2)   # 🔥 vertical down
             elif event.button == 1:
                 tid = palette_tile_at(mx, my)
                 if tid is not None:
@@ -393,10 +404,19 @@ while running:
 
     # Keyboard pan
     keys = pygame.key.get_pressed()
+    speed = 10
+    if keys[pygame.K_LSHIFT]:
+        speed = 25   # turbo
+
     if keys[pygame.K_LEFT]:
-        cam_x = max(0, cam_x - 5)
+        cam_x = max(0, cam_x - speed)
     if keys[pygame.K_RIGHT]:
-        cam_x = min(LEVEL_PX_W - CANVAS_W, cam_x + 5)
+        cam_x = min(LEVEL_PX_W - CANVAS_W, cam_x + speed)
+
+    if keys[pygame.K_UP]:
+        cam_y = max(0, cam_y - speed)
+    if keys[pygame.K_DOWN]:
+        cam_y = min(ROWS * TILE_SIZE - CANVAS_H, cam_y + speed)
 
     draw_canvas(hover_col, hover_row, in_canvas)
     draw_scrollbar()
