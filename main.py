@@ -22,6 +22,7 @@ import sys
 import os
 import random
 import importlib.util
+from ui import GameState, Settings, Button, MenuRenderer
 
 # ------------------------------------------------------------------ #
 #  CONFIG                                                            #
@@ -64,6 +65,11 @@ KNOCKBACK_SPEED        = 6
 PLAYER_KNOCKBACK       = 5
 SCREEN_SHAKE_INTENSITY = 4
 SCREEN_SHAKE_DURATION  = 180
+
+DASH_SPEED        = 14
+DASH_DURATION_MS  = 380
+DASH_COOLDOWN_MS  = 1000
+DASH_DAMAGE       = 15
 
 
 # ------------------------------------------------------------------ #
@@ -154,7 +160,7 @@ class DamageText:
 #  PLAYER                                                            #
 # ------------------------------------------------------------------ #
 class Player:
-    IDLE, WALK, RUN, JUMP, ATTACK = "idle", "walk", "run", "jump", "attack"
+    IDLE, WALK, RUN, JUMP, ATTACK, ATTACK2, DASH = "idle", "walk", "run", "jump", "attack", "attack2", "dash"
 
     def __init__(self, x, y):
         self.rect         = pygame.Rect(x, y, PLAYER_W, PLAYER_H)
@@ -165,16 +171,29 @@ class Player:
         self.health         = PLAYER_MAX_HEALTH
         self._invincible_ms = 0
         self._attack_dealt  = False
+        self._attack2_dealt = False
         self._flash_timer   = 0
         self._kbx           = 0.0
 
+        # Combo: queue next attack while current is playing
+        self._combo_queued  = False
+
+        # Dash state
+        self._dashing        = False
+        self._dash_timer     = 0      # ms remaining in dash
+        self._dash_cooldown  = 0      # ms until next dash allowed
+        self._dash_vx        = 0.0
+        self._dash_dealt     = False  # one damage event per dash
+
         size = (SPRITE_W, SPRITE_H)
         self.anims = {
-            self.IDLE:   Animation(load_strip(f"{ASSETS}/Player/Idle.png",     128, 128, size), 100),
-            self.WALK:   Animation(load_strip(f"{ASSETS}/Player/Walk.png",     128, 128, size),  80),
-            self.RUN:    Animation(load_strip(f"{ASSETS}/Player/Run.png",      128, 128, size),  65),
-            self.JUMP:   Animation(load_strip(f"{ASSETS}/Player/Jump.png",     128, 128, size),  80, loop=False),
-            self.ATTACK: Animation(load_strip(f"{ASSETS}/Player/Attack_1.png", 128, 128, size),  70, loop=False),
+            self.IDLE:    Animation(load_strip(f"{ASSETS}/Player/Idle.png",     128, 128, size), 100),
+            self.WALK:    Animation(load_strip(f"{ASSETS}/Player/Walk.png",     128, 128, size),  80),
+            self.RUN:     Animation(load_strip(f"{ASSETS}/Player/Run.png",      128, 128, size),  65),
+            self.JUMP:    Animation(load_strip(f"{ASSETS}/Player/Jump.png",     128, 128, size),  80, loop=False),
+            self.ATTACK:  Animation(load_strip(f"{ASSETS}/Player/Attack_1.png", 128, 128, size),  70, loop=False),
+            self.ATTACK2: Animation(load_strip(f"{ASSETS}/Player/Attack_2.png", 128, 128, size),  70, loop=False),
+            self.DASH:    Animation(load_strip(f"{ASSETS}/Player/Dash.png",     128, 128, size),  55, loop=False),
         }
         self.state     = self.IDLE
         self.attacking = False
@@ -186,9 +205,25 @@ class Player:
         self.anims[new_state].reset()
 
     def pick_state(self, keys=None):
+        # Dash takes priority until it finishes
+        if self._dashing:
+            if self.anims[self.DASH].done:
+                self._dashing = False
+            else:
+                return
         if self.attacking:
-            if self.anims[self.ATTACK].done:
-                self.attacking = False
+            # Combo: Attack_1 done → chain to Attack_2 if queued
+            if self.state == self.ATTACK and self.anims[self.ATTACK].done:
+                if self._combo_queued:
+                    self._combo_queued  = False
+                    self._attack2_dealt = False
+                    self.set_state(self.ATTACK2)
+                    return
+                else:
+                    self.attacking = False
+            elif self.state == self.ATTACK2 and self.anims[self.ATTACK2].done:
+                self.attacking      = False
+                self._combo_queued  = False
             else:
                 return
         if not self.on_ground:
@@ -200,10 +235,31 @@ class Player:
             self.set_state(self.IDLE)
 
     def start_attack(self):
+        """Start Attack_1, or queue Attack_2 if Attack_1 is already playing."""
+        if self._dashing:
+            return
         if not self.attacking:
-            self.attacking     = True
-            self._attack_dealt = False
+            self.attacking      = True
+            self._attack_dealt  = False
+            self._combo_queued  = False
             self.set_state(self.ATTACK)
+        elif self.state == self.ATTACK and not self.anims[self.ATTACK].done:
+            # Queue the second hit
+            self._combo_queued = True
+
+    def start_dash(self):
+        """Trigger a dash in the facing direction (with cooldown)."""
+        if self._dash_cooldown > 0 or self._dashing:
+            return False
+        self._dashing       = True
+        self._dash_timer    = DASH_DURATION_MS
+        self._dash_cooldown = DASH_COOLDOWN_MS
+        self._dash_vx       = DASH_SPEED if self.facing_right else -DASH_SPEED
+        self._dash_dealt    = False
+        self.attacking      = False
+        self._combo_queued  = False
+        self.set_state(self.DASH)
+        return True
 
     def take_hit(self, damage, knockback_dir=0):
         """Returns True if damage landed (False during invincibility window)."""
@@ -232,16 +288,26 @@ class Player:
             self._invincible_ms -= dt_ms
         if self._flash_timer > 0:
             self._flash_timer -= dt_ms
+        if self._dash_cooldown > 0:
+            self._dash_cooldown -= dt_ms
 
-        self.vx = 0
-        running = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
-        speed = RUN_SPEED if running else MOVE_SPEED
-        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
-            self.vx = -speed
-            self.facing_right = False
-        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
-            self.vx = speed
-            self.facing_right = True
+        if self._dashing:
+            # During dash: override vx with dash velocity, ignore player input
+            self._dash_timer -= dt_ms
+            self.vx = self._dash_vx
+            if self._dash_timer <= 0:
+                self._dash_timer = 0
+                self._dashing    = False
+        else:
+            self.vx = 0
+            running = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            speed = RUN_SPEED if running else MOVE_SPEED
+            if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+                self.vx = -speed
+                self.facing_right = False
+            if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+                self.vx = speed
+                self.facing_right = True
 
         # knockback decays and is added on top of input velocity
         self.vx   += self._kbx
@@ -604,12 +670,44 @@ def _fallback_level():
 class Game:
     def __init__(self):
         pygame.init()
+        pygame.mixer.init()
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.SCALED, vsync=1)
         pygame.display.set_caption("Lost Realm")
         self.clock    = pygame.time.Clock()
         self.font     = pygame.font.SysFont(None, 24)
         self.big_font = pygame.font.SysFont(None, 72)
         self.med_font = pygame.font.SysFont(None, 40)
+
+        # --- gameplay sounds ---
+        self.snd_run        = pygame.mixer.Sound(f"{ASSETS}/sounds/run.wav")
+        self.snd_sword      = pygame.mixer.Sound(f"{ASSETS}/sounds/sword.wav")
+        self.snd_enemy_hurt = pygame.mixer.Sound(f"{ASSETS}/sounds/enemy_hurt.wav")
+        self.snd_jump       = pygame.mixer.Sound(f"{ASSETS}/sounds/jump.wav")
+        self.snd_dash       = pygame.mixer.Sound(f"{ASSETS}/sounds/dash.mp3")
+        self.snd_game_begin = pygame.mixer.Sound(f"{ASSETS}/sounds/game_begin.mp3")
+        self.snd_defeat     = pygame.mixer.Sound(f"{ASSETS}/sounds/defeat.mp3")
+        self.snd_win        = pygame.mixer.Sound(f"{ASSETS}/sounds/win.mp3")
+        self.snd_run.set_volume(0.3)
+        self.snd_jump.set_volume(2)
+        self.snd_dash.set_volume(0.8)
+        self.snd_game_begin.set_volume(0.9)
+        self.snd_defeat.set_volume(0.9)
+        self.snd_win.set_volume(2)
+        self._run_playing = False
+        self._game_begin_channel = None  # tracks the intro sting so bg music can resume
+
+        # --- UI sounds ---
+        self.snd_btn_hover = pygame.mixer.Sound(f"{ASSETS}/sounds/button_hover.mp3")
+        self.snd_btn_click = pygame.mixer.Sound(f"{ASSETS}/sounds/button_click.mp3")
+        self.snd_btn_hover.set_volume(0.4)
+        self.snd_btn_click.set_volume(0.7)
+
+        # all sfx sounds for volume control
+        self._all_sfx = [
+            self.snd_run, self.snd_sword, self.snd_enemy_hurt,
+            self.snd_jump, self.snd_dash, self.snd_game_begin, self.snd_defeat,
+            self.snd_win, self.snd_btn_hover, self.snd_btn_click,
+        ]
 
         bg_path = f"{ASSETS}/Objects/2 Background/Day/Background.png"
         if os.path.exists(bg_path):
@@ -618,14 +716,33 @@ class Game:
         else:
             self.background = None
 
-        self.scene            = "start"
+        # --- settings & UI ---
+        self.settings = Settings()
+
+        # --- background music (streams, loops forever) ---
+        pygame.mixer.music.load(f"{ASSETS}/sounds/bg_sound.mp3")
+        pygame.mixer.music.set_volume(self.settings.music_volume)
+        pygame.mixer.music.play(-1)
+
+        self.menu     = MenuRenderer(
+            self.screen, self.settings,
+            snd_hover=self.snd_btn_hover,
+            snd_click=self.snd_btn_click,
+            background=self.background,
+        )
+
+        self.scene            = GameState.MAIN_MENU
         self._shake_timer     = 0
         self._shake_intensity = 0
+        self._settings_origin = GameState.MAIN_MENU  # where to return after settings
         self._init_level()
         self.running = True
 
     def _init_level(self):
         """(Re-)initialize all game objects. Call on start and restart."""
+        if hasattr(self, "snd_run") and getattr(self, "_run_playing", False):
+            self.snd_run.stop()
+            self._run_playing = False
         self.tilemap              = TileMap(load_level())
         self.enemies, _start      = extract_spawns(self.tilemap)
         self.player               = Player(*(_start or (64, 64)))
@@ -634,6 +751,8 @@ class Game:
         self._initial_enemy_count = len(self.enemies)
         self._shake_timer         = 0
         self._shake_intensity     = 0
+        self._defeat_played       = False
+        self._win_played          = False
 
     def _shake(self, intensity=SCREEN_SHAKE_INTENSITY, duration=SCREEN_SHAKE_DURATION):
         self._shake_intensity = intensity
@@ -648,26 +767,85 @@ class Game:
         self.screen.blit(t, t.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 40)))
         self.screen.blit(s, s.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 40)))
 
+    def _go_settings(self, origin):
+        """Switch to settings and remember where to come back."""
+        self._settings_origin = origin
+        self.scene = GameState.SETTINGS
+
     def handle_events(self):
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 self.running = False
-            elif e.type == pygame.KEYDOWN:
-                if e.key == pygame.K_ESCAPE:
-                    self.running = False
-                elif self.scene == "start" and e.key == pygame.K_RETURN:
-                    self.scene = "playing"
-                elif self.scene in ("gameover", "win") and e.key == pygame.K_r:
+
+            # ---- MAIN MENU ----
+            elif self.scene == GameState.MAIN_MENU:
+                action = self.menu.handle_main_menu_event(e)
+                if action == "start":
                     self._init_level()
-                    self.scene = "playing"
-                elif self.scene == "playing":
-                    if e.key in (pygame.K_SPACE, pygame.K_w, pygame.K_UP):
+                    self.scene = GameState.PLAYING
+                    pygame.mixer.music.pause()
+                    self._game_begin_channel = self.snd_game_begin.play()
+                elif action == "settings":
+                    self._go_settings(GameState.MAIN_MENU)
+                elif action == "quit":
+                    self.running = False
+
+            # ---- SETTINGS ----
+            elif self.scene == GameState.SETTINGS:
+                result = self.menu.handle_settings_event(e, self.screen, self._all_sfx)
+                if result in ("back", None) and result == "back":
+                    self.scene = self._settings_origin
+                elif result == "fs_toggled":
+                    self.screen = self.menu.screen  # surface may be recreated
+
+            # ---- PAUSED ----
+            elif self.scene == GameState.PAUSED:
+                action = self.menu.handle_pause_event(e)
+                if action == "resume":
+                    self.scene = GameState.PLAYING
+                elif action == "settings":
+                    self._go_settings(GameState.PAUSED)
+                elif action == "main_menu":
+                    if self._run_playing:
+                        self.snd_run.stop()
+                        self._run_playing = False
+                    self.scene = GameState.MAIN_MENU
+
+            # ---- PLAYING ----
+            elif self.scene == GameState.PLAYING:
+                if e.type == pygame.KEYDOWN:
+                    if e.key == pygame.K_ESCAPE:
+                        self.scene = GameState.PAUSED
+                    elif e.key in (pygame.K_SPACE, pygame.K_UP):
+                        if self.player.on_ground:
+                            self.snd_jump.play()
                         self.player.jump()
                     elif e.key in (pygame.K_j, pygame.K_x):
                         self.player.start_attack()
+                        self.snd_sword.play()
+                    elif e.key == pygame.K_c:
+                        if self.player.start_dash():
+                            self.snd_dash.play()
+
+            # ---- GAME OVER / WIN ----
+            elif self.scene in (GameState.GAME_OVER, GameState.WIN):
+                if e.type == pygame.KEYDOWN:
+                    if e.key == pygame.K_r:
+                        self._init_level()
+                        self.scene = GameState.PLAYING
+                        pygame.mixer.music.pause()
+                        self._game_begin_channel = self.snd_game_begin.play()
+                    elif e.key == pygame.K_m:
+                        pygame.mixer.music.unpause()
+                        self.scene = GameState.MAIN_MENU
 
     def update(self, dt_ms):
-        if self.scene != "playing":
+        # Resume bg music once the game-begin sting finishes
+        if self._game_begin_channel and not self._game_begin_channel.get_busy():
+            self._game_begin_channel = None
+            pygame.mixer.music.unpause()
+
+        if self.scene != GameState.PLAYING:
             return
 
         if self._shake_timer > 0:
@@ -679,18 +857,46 @@ class Game:
         for enemy in self.enemies:
             enemy.update(dt_ms, self.player.rect, self.tilemap)
 
-        # player swing hits enemies — one damage event per attack animation
-        if self.player.attacking and not self.player._attack_dealt:
+        # Attack_1 hits enemies — one damage event per attack animation
+        if self.player.attacking and self.player.state == Player.ATTACK and not self.player._attack_dealt:
             ar = self.player.attack_rect
             for enemy in self.enemies:
                 if ar.colliderect(enemy.rect):
                     kb_dir = 1 if self.player.facing_right else -1
                     if enemy.take_hit(PLAYER_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                        self.snd_enemy_hurt.play()
                         self.damage_texts.append(
                             DamageText(enemy.rect.centerx, enemy.rect.top - 10,
                                        f"-{PLAYER_ATTACK_DAMAGE}"))
                         self._shake(3, 120)
             self.player._attack_dealt = True
+
+        # Attack_2 (combo hit) — separate damage gate
+        if self.player.attacking and self.player.state == Player.ATTACK2 and not self.player._attack2_dealt:
+            ar = self.player.attack_rect
+            for enemy in self.enemies:
+                if ar.colliderect(enemy.rect):
+                    kb_dir = 1 if self.player.facing_right else -1
+                    if enemy.take_hit(PLAYER_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                        self.snd_enemy_hurt.play()
+                        self.damage_texts.append(
+                            DamageText(enemy.rect.centerx, enemy.rect.top - 10,
+                                       f"-{PLAYER_ATTACK_DAMAGE}", color=(255, 140, 0)))
+                        self._shake(4, 140)
+            self.player._attack2_dealt = True
+
+        # Dash hits enemies — one damage event per dash (mid-dash collision)
+        if self.player._dashing and not self.player._dash_dealt:
+            for enemy in self.enemies:
+                if self.player.rect.colliderect(enemy.rect):
+                    kb_dir = 1 if self.player.facing_right else -1
+                    if enemy.take_hit(DASH_DAMAGE, knockback_dir=kb_dir):
+                        self.snd_enemy_hurt.play()
+                        self.damage_texts.append(
+                            DamageText(enemy.rect.centerx, enemy.rect.top - 10,
+                                       f"-{DASH_DAMAGE}", color=(100, 200, 255)))
+                        self._shake(2, 90)
+            self.player._dash_dealt = True
 
         # enemies deal damage to player — gated by per-enemy cooldown
         for enemy in self.enemies:
@@ -711,13 +917,43 @@ class Game:
 
         self.enemies = [e for e in self.enemies if not e.is_dead]
 
+        # run sound: loop only while sprinting (RUN state) on the ground
+        moving = self.player.on_ground and self.player.state == Player.RUN
+        if moving and not self._run_playing:
+            self.snd_run.play(-1)
+            self._run_playing = True
+        elif not moving and self._run_playing:
+            self.snd_run.stop()
+            self._run_playing = False
+
         if self.player.health <= 0:
-            self.scene = "gameover"
+            if self.scene != GameState.GAME_OVER and not self._defeat_played:
+                self.snd_defeat.play()
+                self._defeat_played = True
+            self.scene = GameState.GAME_OVER
         elif self._initial_enemy_count > 0 and len(self.enemies) == 0:
-            self.scene = "win"
+            if self.scene != GameState.WIN and not self._win_played:
+                self.snd_win.play()
+                self._win_played = True
+            self.scene = GameState.WIN
 
     def draw(self):
-        # shake: temporarily offset camera for world drawing only
+        dt_ms = self.clock.get_time()
+
+        # ---- MAIN MENU ----
+        if self.scene == GameState.MAIN_MENU:
+            self.menu.draw_main_menu(dt_ms)
+            pygame.display.flip()
+            return
+
+        # ---- SETTINGS ----
+        if self.scene == GameState.SETTINGS:
+            self.menu.draw_settings_menu(dt_ms, self._all_sfx)
+            pygame.display.flip()
+            return
+
+        # ---- PLAYING / PAUSED / GAMEOVER / WIN ----
+        # shake
         shake_x = shake_y = 0
         if self._shake_timer > 0:
             shake_x = random.randint(-self._shake_intensity, self._shake_intensity)
@@ -740,27 +976,24 @@ class Game:
         for txt in self.damage_texts:
             txt.draw(self.screen, self.camera, self.font)
 
-        # restore camera before HUD — HUD is screen-space, no shake
+        # restore camera before HUD
         self.camera.x, self.camera.y = old_cx, old_cy
 
         fps = self.font.render(f"FPS: {int(self.clock.get_fps())}", True, (255, 255, 255))
         self.screen.blit(fps, (8, 8))
 
-        if self.scene == "playing":
+        if self.scene in (GameState.PLAYING, GameState.PAUSED):
             draw_health_bar(self.screen, 20, HEIGHT - 36, 200, 18,
                             self.player.health, PLAYER_MAX_HEALTH)
             hp_label = self.font.render(f"HP  {self.player.health}", True, (255, 255, 255))
             self.screen.blit(hp_label, (228, HEIGHT - 33))
 
-        if self.scene == "start":
-            self._draw_overlay("LOST REALM", "Press ENTER to Start",
-                               (255, 220, 100), (200, 200, 200))
-        elif self.scene == "gameover":
-            self._draw_overlay("GAME OVER", "Press R to Restart",
-                               (220, 50, 50), (200, 200, 200))
-        elif self.scene == "win":
-            self._draw_overlay("YOU WIN!", "Press R to Play Again",
-                               (100, 220, 100), (200, 200, 200))
+        if self.scene == GameState.PAUSED:
+            self.menu.draw_pause_menu(dt_ms)
+        elif self.scene == GameState.GAME_OVER:
+            self.menu.draw_gameover()
+        elif self.scene == GameState.WIN:
+            self.menu.draw_win()
 
         pygame.display.flip()
 
