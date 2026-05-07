@@ -18,12 +18,14 @@ import os
 #  GAME STATES                                                        #
 # ------------------------------------------------------------------ #
 class GameState:
-    MAIN_MENU = "main_menu"
-    SETTINGS  = "settings"
-    PLAYING   = "playing"
-    PAUSED    = "paused"
-    GAME_OVER = "gameover"
-    WIN       = "win"
+    MAIN_MENU      = "main_menu"
+    SETTINGS       = "settings"
+    LEVEL_SELECT   = "level_select"
+    PLAYING        = "playing"
+    PAUSED         = "paused"
+    GAME_OVER      = "gameover"
+    WIN            = "win"           # kept for backward compat
+    LEVEL_COMPLETE = "level_complete"
 
 
 # ------------------------------------------------------------------ #
@@ -227,6 +229,16 @@ class MenuRenderer:
         # Keyboard cursor for main menu and pause
         self._mm_cursor  = 0   # main menu
         self._pm_cursor  = 0   # pause menu
+
+        # Level select state
+        self._ls_cursor = 0    # index into selectable part rows
+        self._ls_scroll = 0    # pixel scroll offset
+        self._ls_items  = []   # cached flattened item list
+
+        # Level complete buttons
+        self._lc_next = self._make_btn("Next Level", self.W // 2, self.H // 2 + 20, w=220)
+        self._lc_menu = self._make_btn("Main Menu",  self.W // 2, self.H // 2 + 82, w=220)
+        self._lc_back = self._make_btn("Back to Menu", self.W // 2, self.H // 2 + 20, w=240)
 
         # Animated title glow
         self._title_glow = 0.0
@@ -482,10 +494,8 @@ class MenuRenderer:
         # Fullscreen toggle
         if self.fs_btn.is_clicked(event):
             self.settings.fullscreen = not self.settings.fullscreen
-            flags = pygame.FULLSCREEN | pygame.SCALED if self.settings.fullscreen else pygame.SCALED
-            new_screen = pygame.display.set_mode(
-                (self.W, self.H), flags, vsync=1
-            )
+            flags = (pygame.FULLSCREEN | pygame.SCALED) if self.settings.fullscreen else pygame.SCALED
+            new_screen = pygame.display.set_mode((self.W, self.H), flags)
             self.screen = new_screen
             return "fs_toggled"
 
@@ -521,3 +531,297 @@ class MenuRenderer:
         _center_text(self.screen, self.small_font,
                      "Press R to Play Again  •  M for Main Menu",
                      (200, 200, 200), self.H // 2 + 55)
+
+    # ==============================================================
+    #  LEVEL SELECT
+    # ==============================================================
+    def _build_ls_items(self, levels):
+        """Flatten levels into a list of chapter-header + part-row dicts."""
+        items = []
+        last_ch = None
+        for i, info in enumerate(levels):
+            if info.chapter != last_ch:
+                items.append({"type": "chapter", "ch": info.chapter})
+                last_ch = info.chapter
+            items.append({"type": "part", "idx": i, "info": info})
+        return items
+
+    def draw_level_select(self, levels, current_index, dt_ms, best_time_str_fn=None):
+        if self.background:
+            self.screen.blit(self.background, (0, 0))
+        else:
+            self.screen.fill((8, 5, 20))
+        ov = pygame.Surface((self.W, self.H), pygame.SRCALPHA)
+        ov.fill((0, 0, 0, 140))
+        self.screen.blit(ov, (0, 0))
+
+        # Title
+        panel_r = pygame.Rect(self.W // 2 - 240, 30, 480, 70)
+        _dark_panel(self.screen, panel_r)
+        _center_text(self.screen, self.med_font, "SELECT LEVEL", (255, 215, 80), 68)
+
+        # Refresh item list when levels change
+        if len(self._ls_items) != len(levels) + sum(
+                1 for i, l in enumerate(levels)
+                if i == 0 or l.chapter != levels[i-1].chapter):
+            self._ls_items = self._build_ls_items(levels)
+            self._ls_cursor = 0
+            self._ls_scroll = 0
+
+        items      = self._ls_items
+        ROW_H      = 46
+        HEADER_H   = 30
+        AREA_TOP   = 118
+        AREA_BOT   = self.H - 80
+        AREA_H     = AREA_BOT - AREA_TOP
+        LIST_W     = 520
+        LIST_X     = self.W // 2 - LIST_W // 2
+
+        # Build positions
+        positions = []
+        y = 0
+        for item in items:
+            h = HEADER_H if item["type"] == "chapter" else ROW_H
+            positions.append(y)
+            y += h + 4
+        total_h = y
+
+        # Auto-scroll to keep cursor visible
+        selectable = [i for i, it in enumerate(items) if it["type"] == "part"]
+        if selectable:
+            cur_item_idx = selectable[min(self._ls_cursor, len(selectable)-1)]
+            item_y  = positions[cur_item_idx]
+            item_h  = ROW_H
+            if item_y - self._ls_scroll < 0:
+                self._ls_scroll = item_y
+            elif item_y + item_h - self._ls_scroll > AREA_H:
+                self._ls_scroll = item_y + item_h - AREA_H
+
+        self._ls_scroll = max(0, min(self._ls_scroll, max(0, total_h - AREA_H)))
+
+        # Draw list area
+        list_panel = pygame.Rect(LIST_X - 10, AREA_TOP - 6, LIST_W + 20, AREA_H + 12)
+        _dark_panel(self.screen, list_panel, alpha=140)
+
+        clip_surf = pygame.Surface((LIST_W, AREA_H), pygame.SRCALPHA)
+        sel_part_idx = 0
+        for i, item in enumerate(items):
+            iy = positions[i] - self._ls_scroll
+            if iy + ROW_H < 0 or iy > AREA_H:
+                if item["type"] == "part":
+                    sel_part_idx += 1
+                continue
+
+            if item["type"] == "chapter":
+                ch_label = self.small_font.render(
+                    f"-- CHAPTER {item['ch']} --", True, (255, 215, 80))
+                clip_surf.blit(ch_label, (LIST_W // 2 - ch_label.get_width() // 2, iy + 6))
+            else:
+                is_cur    = (item["idx"] == current_index)
+                is_sel    = (sel_part_idx == self._ls_cursor)
+                bg_col    = (80, 50, 120, 200) if is_sel else (
+                             (40, 70, 40, 180) if is_cur else (20, 15, 40, 160))
+                row_rect  = pygame.Rect(0, iy, LIST_W, ROW_H - 2)
+                row_surf  = pygame.Surface((LIST_W, ROW_H - 2), pygame.SRCALPHA)
+                row_surf.fill(bg_col)
+                clip_surf.blit(row_surf, (0, iy))
+                pygame.draw.rect(clip_surf,
+                                 (160, 120, 220) if is_sel else (80, 60, 110),
+                                 row_rect, 1, border_radius=4)
+
+                info = item["info"]
+                txt  = f"Part {info.part}   {info.display_name}"
+                if is_cur:
+                    txt += "  [current]"
+                col  = (255, 255, 180) if is_sel else (220, 200, 255)
+                lbl  = self.btn_font.render(txt, True, col)
+                clip_surf.blit(lbl, (12, iy + (ROW_H - 2 - lbl.get_height()) // 2))
+
+                if best_time_str_fn is not None:
+                    bt_str = best_time_str_fn(info.chapter, info.part)
+                    if bt_str is not None:
+                        bt_col = (180, 255, 180) if is_sel else (80, 200, 80)
+                        bt_lbl = self.small_font.render(bt_str, True, bt_col)
+                        clip_surf.blit(bt_lbl, (
+                            LIST_W - bt_lbl.get_width() - 12,
+                            iy + (ROW_H - 2 - bt_lbl.get_height()) // 2))
+                sel_part_idx += 1
+
+        self.screen.blit(clip_surf, (LIST_X, AREA_TOP))
+
+        # Back button
+        mouse = pygame.mouse.get_pos()
+        back_btn = self._make_btn("Back", self.W // 2, self.H - 38, w=160, h=44)
+        back_btn.update(mouse, dt_ms)
+        back_btn.draw(self.screen)
+        self._ls_back_rect = back_btn.rect
+
+        # Keyboard hint
+        hint = self.small_font.render(
+            "W/S  or  Arrow keys  to navigate     Enter / Click to start     Esc to go back",
+            True, (140, 120, 160))
+        self.screen.blit(hint, hint.get_rect(center=(self.W // 2, self.H - 14)))
+
+    def handle_level_select_event(self, event, levels):
+        """
+        Returns:
+            ("play", level_index)  – user chose a level
+            "back"                 – go back to main menu
+            None                   – no action
+        """
+        if not self._ls_items:
+            self._ls_items = self._build_ls_items(levels)
+
+        selectable = [it for it in self._ls_items if it["type"] == "part"]
+        n = len(selectable)
+        if n == 0:
+            return None
+
+        if event.type == pygame.KEYDOWN:
+            if event.key in (pygame.K_s, pygame.K_DOWN):
+                self._ls_cursor = (self._ls_cursor + 1) % n
+                if self.snd_hover:
+                    self.snd_hover.play()
+            elif event.key in (pygame.K_w, pygame.K_UP):
+                self._ls_cursor = (self._ls_cursor - 1) % n
+                if self.snd_hover:
+                    self.snd_hover.play()
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                if self.snd_click:
+                    self.snd_click.play()
+                return ("play", selectable[self._ls_cursor]["idx"])
+            elif event.key == pygame.K_ESCAPE:
+                return "back"
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            # Check Back button
+            if hasattr(self, "_ls_back_rect") and self._ls_back_rect.collidepoint(event.pos):
+                if self.snd_click:
+                    self.snd_click.play()
+                return "back"
+            # Check list rows — rebuild item positions
+            LIST_W   = 520
+            LIST_X   = self.W // 2 - LIST_W // 2
+            ROW_H    = 46
+            HEADER_H = 30
+            AREA_TOP = 118
+            items    = self._ls_items
+            y        = 0
+            sel_idx  = 0
+            for item in items:
+                h  = HEADER_H if item["type"] == "chapter" else ROW_H
+                ry = AREA_TOP + y - self._ls_scroll
+                if item["type"] == "part":
+                    row_rect = pygame.Rect(LIST_X, ry, LIST_W, h - 2)
+                    if row_rect.collidepoint(event.pos):
+                        self._ls_cursor = sel_idx
+                        if self.snd_click:
+                            self.snd_click.play()
+                        return ("play", item["idx"])
+                    sel_idx += 1
+                y += h + 4
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button in (4, 5):
+            self._ls_scroll += -40 if event.button == 4 else 40
+
+        return None
+
+    # ==============================================================
+    #  LEVEL COMPLETE
+    # ==============================================================
+    def draw_level_complete(self, has_next, level_info, dt_ms,
+                            current_time_str=None, best_time_str=None, is_new_record=False):
+        """Overlay drawn on top of the finished level scene."""
+        ov = pygame.Surface((self.W, self.H), pygame.SRCALPHA)
+        ov.fill((0, 0, 0, 170))
+        self.screen.blit(ov, (0, 0))
+
+        has_time = current_time_str is not None
+        if has_time and has_next:   panel_h = 360
+        elif has_time:              panel_h = 300
+        elif has_next:              panel_h = 260
+        else:                       panel_h = 210
+
+        panel_r = pygame.Rect(self.W // 2 - 260, self.H // 2 - panel_h // 2, 520, panel_h)
+        _dark_panel(self.screen, panel_r)
+
+        top = panel_r.top
+        cx  = self.W // 2
+
+        _center_text(self.screen, self.overlay_font, "LEVEL COMPLETE!",
+                     (100, 230, 120), top + 58)
+
+        if level_info:
+            sub = self.small_font.render(
+                f"Chapter {level_info.chapter}  -  {level_info.display_name}",
+                True, (200, 200, 160))
+            self.screen.blit(sub, sub.get_rect(center=(cx, top + 104)))
+
+        cy = top + 140
+
+        if has_time:
+            # semi-transparent strip behind the time rows
+            strip_r = pygame.Rect(cx - 185, cy - 6, 370, 84)
+            strip   = pygame.Surface((strip_r.width, strip_r.height), pygame.SRCALPHA)
+            strip.fill((0, 0, 0, 60))
+            self.screen.blit(strip, strip_r.topleft)
+            pygame.draw.rect(self.screen, (80, 60, 110), strip_r, 1, border_radius=6)
+
+            # current time row
+            t_lbl = self.small_font.render("Time", True, (170, 150, 200))
+            t_val = self.btn_font.render(current_time_str, True, (255, 215, 80))
+            self.screen.blit(t_lbl, (cx - 175, cy + 4))
+            self.screen.blit(t_val, t_val.get_rect(right=cx + 175, top=cy))
+
+            # best time row
+            by    = cy + 44
+            b_lbl = self.small_font.render("Best", True, (170, 150, 200))
+            self.screen.blit(b_lbl, (cx - 175, by + 4))
+
+            if best_time_str:
+                b_col = (100, 255, 160) if is_new_record else (200, 200, 255)
+                b_str = f"{best_time_str}  ★" if is_new_record else best_time_str
+                b_val = self.small_font.render(b_str, True, b_col)
+                self.screen.blit(b_val, b_val.get_rect(right=cx + 175, top=by))
+            else:
+                no_rec = self.small_font.render("--", True, (130, 130, 130))
+                self.screen.blit(no_rec, no_rec.get_rect(right=cx + 175, top=by))
+
+            cy += 96
+
+        mouse = pygame.mouse.get_pos()
+        if has_next:
+            self._lc_next.base_rect.center = (cx, cy)
+            self._lc_next.rect.center      = (cx, cy)
+            self._lc_next.update(mouse, dt_ms)
+            self._lc_next.draw(self.screen)
+            cy += 62
+
+        self._lc_menu.base_rect.center = (cx, cy)
+        self._lc_menu.rect.center      = (cx, cy)
+        self._lc_menu.update(mouse, dt_ms)
+        self._lc_menu.draw(self.screen)
+
+        hint = self.small_font.render(
+            ("N - Next Level   " if has_next else "") + "M - Main Menu",
+            True, (140, 120, 160))
+        self.screen.blit(hint, hint.get_rect(center=(cx, panel_r.bottom - 14)))
+
+    def handle_level_complete_event(self, event, has_next):
+        """Returns: 'next', 'menu', or None."""
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_n and has_next:
+                return "next"
+            if event.key == pygame.K_m:
+                return "menu"
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if has_next and self._lc_next.rect.collidepoint(event.pos):
+                if self.snd_click:
+                    self.snd_click.play()
+                return "next"
+            if self._lc_menu.rect.collidepoint(event.pos):
+                if self.snd_click:
+                    self.snd_click.play()
+                return "menu"
+        return None

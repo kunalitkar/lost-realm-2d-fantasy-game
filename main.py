@@ -23,10 +23,12 @@ import os
 import random
 import importlib.util
 from ui import GameState, Settings, Button, MenuRenderer
+from level_manager import LevelManager
+from timer import LevelTimer, BestTimeManager
 
 # ------------------------------------------------------------------ #
 #  CONFIG                                                            #
-# ------------------------------------A------------------------------ #
+# ------------------------------------------------------------------ #
 WIDTH, HEIGHT = 960, 640
 FPS           = 60
 
@@ -55,7 +57,7 @@ TILE_PLAYER_SPAWNER            = 27
 
 SOLID_TILES = frozenset(range(1, 19))
 
-PLAYER_MAX_HEALTH   = 100
+PLAYER_MAX_HEALTH   = 400
 PLAYER_ATTACK_RANGE = 64
 PLAYER_ATTACK_DAMAGE= 25
 PLAYER_INVINCIBLE_MS= 600
@@ -568,6 +570,92 @@ TILE_SOURCES = {
     23: f"{ASSETS}/tiles/large_decor/0.jpg",
     24: f"{ASSETS}/tiles/large_decor/1.jpg",
     25: f"{ASSETS}/tiles/large_decor/2.jpg",
+    # Benches (28–31)
+    28: "assets/Objects/3 Objects/Benches/1.png",
+    29: "assets/Objects/3 Objects/Benches/2.png",
+    30: "assets/Objects/3 Objects/Benches/3.png",
+    31: "assets/Objects/3 Objects/Benches/4.png",
+    # Bushes (32–51)
+    32: "assets/Objects/3 Objects/Bushes/1.png",
+    33: "assets/Objects/3 Objects/Bushes/2.png",
+    34: "assets/Objects/3 Objects/Bushes/3.png",
+    35: "assets/Objects/3 Objects/Bushes/4.png",
+    36: "assets/Objects/3 Objects/Bushes/5.png",
+    37: "assets/Objects/3 Objects/Bushes/6.png",
+    38: "assets/Objects/3 Objects/Bushes/7.png",
+    39: "assets/Objects/3 Objects/Bushes/8.png",
+    40: "assets/Objects/3 Objects/Bushes/9.png",
+    41: "assets/Objects/3 Objects/Bushes/10.png",
+    42: "assets/Objects/3 Objects/Bushes/11.png",
+    43: "assets/Objects/3 Objects/Bushes/12.png",
+    44: "assets/Objects/3 Objects/Bushes/13.png",
+    45: "assets/Objects/3 Objects/Bushes/14.png",
+    46: "assets/Objects/3 Objects/Bushes/15.png",
+    47: "assets/Objects/3 Objects/Bushes/16.png",
+    48: "assets/Objects/3 Objects/Bushes/17.png",
+    49: "assets/Objects/3 Objects/Bushes/18.png",
+    50: "assets/Objects/3 Objects/Bushes/19.png",
+    51: "assets/Objects/3 Objects/Bushes/20.png",
+    # Fence (52–60)
+    52: "assets/Objects/3 Objects/Fence/1.png",
+    53: "assets/Objects/3 Objects/Fence/2.png",
+    54: "assets/Objects/3 Objects/Fence/2_1.png",
+    55: "assets/Objects/3 Objects/Fence/3.png",
+    56: "assets/Objects/3 Objects/Fence/4.png",
+    57: "assets/Objects/3 Objects/Fence/4_1.png",
+    58: "assets/Objects/3 Objects/Fence/5.png",
+    59: "assets/Objects/3 Objects/Fence/6.png",
+    60: "assets/Objects/3 Objects/Fence/7.png",
+    # Fountain (61–62)
+    61: "assets/Objects/3 Objects/Fountain/1.png",
+    62: "assets/Objects/3 Objects/Fountain/2.png",
+    # Grass (63–77)
+    63: "assets/Objects/3 Objects/Grass/1.png",
+    64: "assets/Objects/3 Objects/Grass/2.png",
+    65: "assets/Objects/3 Objects/Grass/3.png",
+    66: "assets/Objects/3 Objects/Grass/4.png",
+    67: "assets/Objects/3 Objects/Grass/5.png",
+    68: "assets/Objects/3 Objects/Grass/6.png",
+    69: "assets/Objects/3 Objects/Grass/7.png",
+    70: "assets/Objects/3 Objects/Grass/8.png",
+    71: "assets/Objects/3 Objects/Grass/9.png",
+    72: "assets/Objects/3 Objects/Grass/10.png",
+    73: "assets/Objects/3 Objects/Grass/11.png",
+    74: "assets/Objects/3 Objects/Grass/12.png",
+    75: "assets/Objects/3 Objects/Grass/13.png",
+    76: "assets/Objects/3 Objects/Grass/14.png",
+    77: "assets/Objects/3 Objects/Grass/15.png",
+    # Leaf (78–83)
+    78: "assets/Objects/3 Objects/Leaf/1.png",
+    79: "assets/Objects/3 Objects/Leaf/2.png",
+    80: "assets/Objects/3 Objects/Leaf/3.png",
+    81: "assets/Objects/3 Objects/Leaf/4.png",
+    82: "assets/Objects/3 Objects/Leaf/5.png",
+    83: "assets/Objects/3 Objects/Leaf/6.png",
+    # Other (84–99)
+    84: "assets/Objects/3 Objects/Other/Box.png",
+    85: "assets/Objects/3 Objects/Other/Garbage_Can1.png",
+    86: "assets/Objects/3 Objects/Other/Garbage_Can2.png",
+    87: "assets/Objects/3 Objects/Other/Ladder1.png",
+    88: "assets/Objects/3 Objects/Other/Ladder2.png",
+    89: "assets/Objects/3 Objects/Other/Ramp1.png",
+    90: "assets/Objects/3 Objects/Other/Ramp2.png",
+    91: "assets/Objects/3 Objects/Other/Ramp3.png",
+    92: "assets/Objects/3 Objects/Other/Skateboard1.png",
+    93: "assets/Objects/3 Objects/Other/Skateboard2.png",
+    94: "assets/Objects/3 Objects/Other/Skateboard3.png",
+    95: "assets/Objects/3 Objects/Other/Skateboard4.png",
+    96: "assets/Objects/3 Objects/Other/Tree1.png",
+    97: "assets/Objects/3 Objects/Other/Tree2.png",
+    98: "assets/Objects/3 Objects/Other/Tree3.png",
+    99: "assets/Objects/3 Objects/Other/Tree4.png",
+    # Stones (100–105)
+   100: "assets/Objects/3 Objects/Stones/1.png",
+   101: "assets/Objects/3 Objects/Stones/2.png",
+   102: "assets/Objects/3 Objects/Stones/3.png",
+   103: "assets/Objects/3 Objects/Stones/4.png",
+   104: "assets/Objects/3 Objects/Stones/5.png",
+   105: "assets/Objects/3 Objects/Stones/6.png",
 }
 
 
@@ -579,11 +667,23 @@ class TileMap:
         self.pixel_w = self.cols * TILE_SIZE
         self.pixel_h = self.rows * TILE_SIZE
 
+        # tile_id -> render size in pixels (oversize decorative tiles)
+        OVERSIZED = {25: TILE_SIZE * 3}
+
         self.images = {}
         for tid, path in TILE_SOURCES.items():
-            img = pygame.image.load(path).convert()
-            scaled = pygame.transform.scale(img, (TILE_SIZE, TILE_SIZE))
-            scaled.set_colorkey((0, 0, 0))
+            if not os.path.exists(path):
+                print(f"[TileMap] WARNING: missing asset {path!r} for tile {tid}")
+                continue
+            sz = OVERSIZED.get(tid, TILE_SIZE)
+            if path.endswith(".png"):
+                img    = pygame.image.load(path).convert_alpha()
+                scaled = pygame.transform.scale(img, (sz, sz))
+                # no set_colorkey — alpha channel is preserved
+            else:
+                img    = pygame.image.load(path).convert()
+                scaled = pygame.transform.scale(img, (sz, sz))
+                scaled.set_colorkey((0, 0, 0))
             self.images[tid] = scaled
 
     def is_solid(self, col, row):
@@ -610,8 +710,18 @@ class TileMap:
         for r in range(r1, r2):
             for c in range(c1, c2):
                 tid = self.grid[r][c]
-                if tid and tid in self.images:
-                    surf.blit(self.images[tid], (c * TILE_SIZE - cx, r * TILE_SIZE - cy))
+                if not tid or tid not in self.images:
+                    continue
+                img = self.images[tid]
+                w, h = img.get_size()
+                if w != TILE_SIZE:
+                    # bottom-align on the tile row, center horizontally on the tile column
+                    dx = c * TILE_SIZE - cx - (w - TILE_SIZE) // 2
+                    dy = (r + 1) * TILE_SIZE - cy - h
+                else:
+                    dx = c * TILE_SIZE - cx
+                    dy = r * TILE_SIZE - cy
+                surf.blit(img, (dx, dy))
 
 
 # ------------------------------------------------------------------ #
@@ -687,6 +797,7 @@ class Game:
         self.snd_game_begin = pygame.mixer.Sound(f"{ASSETS}/sounds/game_begin.mp3")
         self.snd_defeat     = pygame.mixer.Sound(f"{ASSETS}/sounds/defeat.mp3")
         self.snd_win        = pygame.mixer.Sound(f"{ASSETS}/sounds/win.mp3")
+        self.snd_hurt       = pygame.mixer.Sound(f"{ASSETS}/sounds/hurt.mp3")
         self.snd_run.set_volume(0.3)
         self.snd_jump.set_volume(2)
         self.snd_dash.set_volume(0.8)
@@ -731,19 +842,22 @@ class Game:
             background=self.background,
         )
 
+        self.level_manager    = LevelManager()
         self.scene            = GameState.MAIN_MENU
         self._shake_timer     = 0
         self._shake_intensity = 0
         self._settings_origin = GameState.MAIN_MENU  # where to return after settings
+        self.timer      = LevelTimer()
+        self.best_times = BestTimeManager()
         self._init_level()
         self.running = True
 
     def _init_level(self):
-        """(Re-)initialize all game objects. Call on start and restart."""
+        """(Re-)initialize all game objects for the current level_manager index."""
         if hasattr(self, "snd_run") and getattr(self, "_run_playing", False):
             self.snd_run.stop()
             self._run_playing = False
-        self.tilemap              = TileMap(load_level())
+        self.tilemap              = TileMap(self.level_manager.load_level())
         self.enemies, _start      = extract_spawns(self.tilemap)
         self.player               = Player(*(_start or (64, 64)))
         self.camera               = Camera(self.tilemap.pixel_w, self.tilemap.pixel_h)
@@ -751,8 +865,20 @@ class Game:
         self._initial_enemy_count = len(self.enemies)
         self._shake_timer         = 0
         self._shake_intensity     = 0
-        self._defeat_played       = False
-        self._win_played          = False
+        self._defeat_played          = False
+        self._win_played             = False
+        self.timer.reset_timer()
+        self._level_complete_time_ms = 0
+        self._level_is_new_record    = False
+
+    def _start_level(self, index):
+        """Set active level by index, re-init, and begin play."""
+        self.level_manager.current_index = index
+        self._init_level()
+        self.timer.start_timer()
+        self.scene = GameState.PLAYING
+        pygame.mixer.music.pause()
+        self._game_begin_channel = self.snd_game_begin.play()
 
     def _shake(self, intensity=SCREEN_SHAKE_INTENSITY, duration=SCREEN_SHAKE_DURATION):
         self._shake_intensity = intensity
@@ -772,37 +898,57 @@ class Game:
         self._settings_origin = origin
         self.scene = GameState.SETTINGS
 
+    def _toggle_fullscreen(self):
+        self.settings.fullscreen = not self.settings.fullscreen
+        flags = (pygame.FULLSCREEN | pygame.SCALED) if self.settings.fullscreen else pygame.SCALED
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT), flags)
+        self.menu.screen = self.screen
+
     def handle_events(self):
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 self.running = False
+                continue
+
+            if e.type == pygame.KEYDOWN and e.key == pygame.K_F11:
+                self._toggle_fullscreen()
+                continue
 
             # ---- MAIN MENU ----
-            elif self.scene == GameState.MAIN_MENU:
+            if self.scene == GameState.MAIN_MENU:
                 action = self.menu.handle_main_menu_event(e)
                 if action == "start":
-                    self._init_level()
-                    self.scene = GameState.PLAYING
-                    pygame.mixer.music.pause()
-                    self._game_begin_channel = self.snd_game_begin.play()
+                    self.level_manager.refresh()
+                    self.menu._ls_items = []   # force rebuild
+                    self.scene = GameState.LEVEL_SELECT
                 elif action == "settings":
                     self._go_settings(GameState.MAIN_MENU)
                 elif action == "quit":
                     self.running = False
 
+            # ---- LEVEL SELECT ----
+            elif self.scene == GameState.LEVEL_SELECT:
+                result = self.menu.handle_level_select_event(
+                    e, self.level_manager.levels)
+                if result == "back":
+                    self.scene = GameState.MAIN_MENU
+                elif isinstance(result, tuple) and result[0] == "play":
+                    self._start_level(result[1])
+
             # ---- SETTINGS ----
             elif self.scene == GameState.SETTINGS:
                 result = self.menu.handle_settings_event(e, self.screen, self._all_sfx)
-                if result in ("back", None) and result == "back":
+                if result == "back":
                     self.scene = self._settings_origin
                 elif result == "fs_toggled":
-                    self.screen = self.menu.screen  # surface may be recreated
+                    self.screen = self.menu.screen
 
             # ---- PAUSED ----
             elif self.scene == GameState.PAUSED:
                 action = self.menu.handle_pause_event(e)
                 if action == "resume":
                     self.scene = GameState.PLAYING
+                    self.timer.resume_timer()
                 elif action == "settings":
                     self._go_settings(GameState.PAUSED)
                 elif action == "main_menu":
@@ -816,6 +962,7 @@ class Game:
                 if e.type == pygame.KEYDOWN:
                     if e.key == pygame.K_ESCAPE:
                         self.scene = GameState.PAUSED
+                        self.timer.pause_timer()
                     elif e.key in (pygame.K_SPACE, pygame.K_UP):
                         if self.player.on_ground:
                             self.snd_jump.play()
@@ -827,14 +974,21 @@ class Game:
                         if self.player.start_dash():
                             self.snd_dash.play()
 
-            # ---- GAME OVER / WIN ----
-            elif self.scene in (GameState.GAME_OVER, GameState.WIN):
+            # ---- LEVEL COMPLETE ----
+            elif self.scene == GameState.LEVEL_COMPLETE:
+                _, nxt_idx = self.level_manager.get_next()
+                result = self.menu.handle_level_complete_event(e, nxt_idx is not None)
+                if result == "next" and nxt_idx is not None:
+                    self._start_level(nxt_idx)
+                elif result == "menu":
+                    pygame.mixer.music.unpause()
+                    self.scene = GameState.MAIN_MENU
+
+            # ---- GAME OVER ----
+            elif self.scene == GameState.GAME_OVER:
                 if e.type == pygame.KEYDOWN:
                     if e.key == pygame.K_r:
-                        self._init_level()
-                        self.scene = GameState.PLAYING
-                        pygame.mixer.music.pause()
-                        self._game_begin_channel = self.snd_game_begin.play()
+                        self._start_level(self.level_manager.current_index)
                     elif e.key == pygame.K_m:
                         pygame.mixer.music.unpause()
                         self.scene = GameState.MAIN_MENU
@@ -852,6 +1006,7 @@ class Game:
             self._shake_timer -= dt_ms
 
         keys = pygame.key.get_pressed()
+        self.timer.update(dt_ms)
         self.player.update(dt_ms, keys, self.tilemap)
         self.camera.update(self.player.rect)
         for enemy in self.enemies:
@@ -905,6 +1060,7 @@ class Game:
                     and enemy.rect.inflate(40, 10).colliderect(self.player.rect)):
                 kb_dir = 1 if enemy.facing_right else -1
                 if self.player.take_hit(ENEMY_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                    self.snd_hurt.play()
                     self.damage_texts.append(
                         DamageText(self.player.rect.centerx, self.player.rect.top - 10,
                                    f"-{ENEMY_ATTACK_DAMAGE}", color=(255, 200, 50)))
@@ -932,10 +1088,16 @@ class Game:
                 self._defeat_played = True
             self.scene = GameState.GAME_OVER
         elif self._initial_enemy_count > 0 and len(self.enemies) == 0:
-            if self.scene != GameState.WIN and not self._win_played:
+            if self.scene != GameState.LEVEL_COMPLETE and not self._win_played:
                 self.snd_win.play()
                 self._win_played = True
-            self.scene = GameState.WIN
+                self.timer.stop_timer()
+                info = self.level_manager.get_level_info()
+                if info:
+                    self._level_complete_time_ms = self.timer.get_elapsed_ms()
+                    self._level_is_new_record    = self.best_times.save_best_time(
+                        info.chapter, info.part, self._level_complete_time_ms)
+            self.scene = GameState.LEVEL_COMPLETE
 
     def draw(self):
         dt_ms = self.clock.get_time()
@@ -952,7 +1114,17 @@ class Game:
             pygame.display.flip()
             return
 
-        # ---- PLAYING / PAUSED / GAMEOVER / WIN ----
+        # ---- LEVEL SELECT ----
+        if self.scene == GameState.LEVEL_SELECT:
+            self.menu.draw_level_select(
+                self.level_manager.levels,
+                self.level_manager.current_index,
+                dt_ms,
+                best_time_str_fn=lambda ch, pt: self.best_times.get_best_time_str(ch, pt))
+            pygame.display.flip()
+            return
+
+        # ---- PLAYING / PAUSED / GAMEOVER / LEVEL_COMPLETE ----
         # shake
         shake_x = shake_y = 0
         if self._shake_timer > 0:
@@ -987,13 +1159,24 @@ class Game:
                             self.player.health, PLAYER_MAX_HEALTH)
             hp_label = self.font.render(f"HP  {self.player.health}", True, (255, 255, 255))
             self.screen.blit(hp_label, (228, HEIGHT - 33))
+            self.timer.draw_hud(self.screen, self.med_font)
 
         if self.scene == GameState.PAUSED:
             self.menu.draw_pause_menu(dt_ms)
         elif self.scene == GameState.GAME_OVER:
             self.menu.draw_gameover()
-        elif self.scene == GameState.WIN:
-            self.menu.draw_win()
+        elif self.scene == GameState.LEVEL_COMPLETE:
+            _, nxt_idx  = self.level_manager.get_next()
+            level_info  = self.level_manager.get_level_info()
+            best_str    = (self.best_times.get_best_time_str(level_info.chapter, level_info.part)
+                           if level_info else None)
+            self.menu.draw_level_complete(
+                nxt_idx is not None,
+                level_info,
+                dt_ms,
+                current_time_str=LevelTimer.format_time(self._level_complete_time_ms),
+                best_time_str=best_str,
+                is_new_record=self._level_is_new_record)
 
         pygame.display.flip()
 

@@ -1,7 +1,6 @@
 import pygame
 import sys
-import os
-import importlib.util
+from level_manager import LevelManager
 
 pygame.init()
 
@@ -70,8 +69,19 @@ def load_tiles():
 # (tile_id, label, palette_surf, canvas_surf)
 _all_tiles  = load_tiles()
 
-# Canvas tile cache: tile_id → 32×32 surface
+# Canvas tile cache: tile_id → 32×32 surface (normal tiles)
 _tile_cache = {tid: map_s for tid, _, _, map_s in _all_tiles}
+
+# Oversized decorative tiles: tile_id → (surface, pixel_size)
+_OVERSIZED = {25: TILE_SIZE * 3}
+_oversized_cache = {}
+for _tid, _sz in _OVERSIZED.items():
+    if _tid in TILE_MAP:
+        _folder, _variant = TILE_MAP[_tid]
+        _img = pygame.image.load(f"assets/tiles/{_folder}/{_variant}.jpg").convert()
+        _s   = pygame.transform.scale(_img, (_sz, _sz))
+        _s.set_colorkey((0, 0, 0))
+        _oversized_cache[_tid] = _s
 
 
 def get_tile_surf(tile_id):
@@ -82,49 +92,59 @@ background_img = pygame.image.load("assets/Objects/2 Background/Day/Background.p
 background_img = pygame.transform.scale(background_img, (CANVAS_W, CANVAS_H))
 
 # ------------------------------------------------------------------ #
-#  LEVEL I/O                                                          #
+#  LEVEL MANAGER + I/O                                                #
 # ------------------------------------------------------------------ #
-LEVEL_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "level_data.py")
+_lm = LevelManager()
 
-DEFAULT_LEVEL = [[0] * COLS for _ in range(ROWS)]
-for c in range(COLS):
-    DEFAULT_LEVEL[22][c] = 2   # grass/1  — surface row
-    DEFAULT_LEVEL[23][c] = 5   # grass/4  — fill row
-    DEFAULT_LEVEL[24][c] = 5   # grass/4  — fill row
+# Chapter/part for new-level creation (not yet saved)
+_ed_chapter, _ed_part = (_lm.levels[-1].chapter, _lm.levels[-1].part) if _lm.levels else (1, 1)
+
+
+def _pad_grid(grid):
+    while len(grid) < ROWS:
+        grid.append([0] * COLS)
+    for row in grid:
+        while len(row) < COLS:
+            row.append(0)
+    return [row[:COLS] for row in grid[:ROWS]]
 
 
 def load_level():
-    if os.path.exists(LEVEL_DATA_PATH):
-        try:
-            spec = importlib.util.spec_from_file_location("level_data", LEVEL_DATA_PATH)
-            mod  = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            raw  = mod.LEVEL
-            # Support both old string format and new integer format
-            if raw and isinstance(raw[0], str):
-                grid = [[15 if c == 'X' else 0 for c in row] for row in raw]
-            else:
-                grid = [list(row) for row in raw]
-            while len(grid) < ROWS:
-                grid.append([0] * COLS)
-            for row in grid:
-                while len(row) < COLS:
-                    row.append(0)
-            return [row[:COLS] for row in grid[:ROWS]]
-        except Exception as e:
-            print(f"Error loading level_data.py: {e}")
-    return [row[:] for row in DEFAULT_LEVEL]
+    return _pad_grid(_lm.load_level())
 
 
 def save_level(grid):
-    with open(LEVEL_DATA_PATH, 'w') as f:
-        f.write("# Integer tile grid: 0 = empty, 1-27 = tile ID from assets/tiles/<folder>/<variant>.png\n")
-        f.write("# Edit with level_editor.py\n\n")
-        f.write("LEVEL = [\n")
-        for i, row in enumerate(grid):
-            f.write(f"    {row},  # row {i:2d}  y={i * TILE_SIZE}\n")
-        f.write("]\n")
-    print(f"Saved → {LEVEL_DATA_PATH}")
+    info = _lm.get_level_info()
+    if info:
+        _lm.save_level(grid, info.chapter, info.part, info.display_name)
+        print(f"Saved: Ch.{info.chapter} Pt.{info.part} - {info.display_name}")
+    else:
+        _lm.save_level(grid, _ed_chapter, _ed_part, "New Level")
+        print(f"Saved: Ch.{_ed_chapter} Pt.{_ed_part}")
+
+
+def nav_level(delta):
+    """Move to adjacent level; returns new grid or None if already at boundary."""
+    if not _lm.levels:
+        return None
+    new_idx = _lm.current_index + delta
+    if not (0 <= new_idx < len(_lm.levels)):
+        return None
+    return _pad_grid(_lm.load_level(new_idx))
+
+
+def new_level():
+    """Blank grid saved to the next available chapter/part slot."""
+    global _ed_chapter, _ed_part
+    _ed_chapter, _ed_part = _lm.next_available_slot()
+    blank = [[0] * COLS for _ in range(ROWS)]
+    for c in range(COLS):
+        blank[22][c] = 2
+        blank[23][c] = 5
+        blank[24][c] = 5
+    _lm.save_level(blank, _ed_chapter, _ed_part, "New Level")
+    _lm.current_index = len(_lm.levels) - 1
+    return _pad_grid(blank)
 
 
 # ------------------------------------------------------------------ #
@@ -151,7 +171,7 @@ palette_total_rows = (len(_all_tiles) + PALETTE_COLS - 1) // PALETTE_COLS
 
 # Panel layout constants
 PANEL_X         = CANVAS_W
-PALETTE_LABEL_Y = 148        # y in panel where "TILES" label sits
+PALETTE_LABEL_Y = 175        # shifted down to make room for level-nav section
 PALETTE_AREA_Y  = PALETTE_LABEL_Y + 22   # y where tile grid starts
 PALETTE_AREA_H  = EDITOR_H - PALETTE_AREA_Y - 28   # height of the scrollable area
 PALETTE_MAX_SCR = max(0, palette_total_rows * (PALETTE_TILE_SZ + PALETTE_PAD) - PALETTE_AREA_H)
@@ -184,10 +204,17 @@ def draw_canvas(hover_col, hover_row, in_canvas):
                 continue
             sx = ci * TILE_SIZE - cam_x
             sy = ri * TILE_SIZE - cam_y
-            if -TILE_SIZE <= sx <= CANVAS_W:
+            if cell in _oversized_cache:
+                os_surf = _oversized_cache[cell]
+                w = os_surf.get_width()
+                dx = sx - (w - TILE_SIZE) // 2
+                dy = sy + TILE_SIZE - w   # bottom-align
+                if dx + w >= 0 and dx <= CANVAS_W:
+                    screen.blit(os_surf, (dx, dy))
+            elif -TILE_SIZE <= sx <= CANVAS_W:
                 surf = get_tile_surf(cell)
                 if surf:
-                    screen.blit(surf, (sx,sy))
+                    screen.blit(surf, (sx, sy))
 
     if show_grid:
         grid_surf.fill((0, 0, 0, 0))
@@ -230,8 +257,32 @@ def draw_panel(hover_col, hover_row):
 
     # Title
     t = font_title.render("LEVEL EDITOR", True, (170, 190, 255))
-    screen.blit(t, (xc - t.get_width() // 2, y));  y += 30
-    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 8
+    screen.blit(t, (xc - t.get_width() // 2, y));  y += 28
+    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 6
+
+    # ---- Level navigation ----
+    info     = _lm.get_level_info()
+    total    = len(_lm.levels)
+    cur_idx  = _lm.current_index + 1  # 1-based display
+
+    if info:
+        ch_pt = font_sm.render(f"Ch.{info.chapter}  Pt.{info.part}  ({cur_idx}/{total})", True, KEY_COL)
+        screen.blit(ch_pt, (x0, y));  y += 16
+        name_surf = font_sm.render(info.display_name[:22], True, (200, 190, 255))
+        screen.blit(name_surf, (x0, y));  y += 16
+    else:
+        screen.blit(font_sm.render("No levels", True, (180, 80, 80)), (x0, y));  y += 32
+
+    # Prev / Next / New buttons (rendered as small clickable labels)
+    btn_y   = y
+    btn_col = (80, 160, 255)
+    for label, rx in [("< Prev", PANEL_X + 4), ("Next >", PANEL_X + 74), ("+ New", PANEL_X + 148)]:
+        pygame.draw.rect(screen, (30, 32, 52), (rx, btn_y, 66, 18), border_radius=3)
+        pygame.draw.rect(screen, (60, 65, 110), (rx, btn_y, 66, 18), 1, border_radius=3)
+        lbl = font_sm.render(label, True, btn_col)
+        screen.blit(lbl, (rx + 33 - lbl.get_width() // 2, btn_y + 2))
+    y += 24
+    pygame.draw.line(screen, DIVIDER, (x0, y), (PANEL_X + PANEL_W - 8, y));  y += 6
 
     # Cursor info
     for text, col in [
@@ -290,7 +341,7 @@ def draw_panel(hover_col, hover_row):
 
     # Bottom: compact key reference
     by = EDITOR_H - 26
-    for i, (key, desc) in enumerate([("G", "grid"), ("S", "save"), ("L", "load"), ("Z", "undo"), ("C", "clear")]):
+    for i, (key, desc) in enumerate([("G", "grid"), ("S", "save"), ("Z", "undo"), ("C", "clear"), ("N", "new")]):
         kx = PANEL_X + 4 + i * 42
         pygame.draw.rect(screen, (38, 40, 62), (kx, by, 40, 18), border_radius=2)
         k = font_sm.render(key, True, KEY_COL)
@@ -347,10 +398,6 @@ while running:
                 save_level(level_grid)
                 status_msg   = "Saved!"
                 status_timer = 2000
-            elif event.key == pygame.K_l:
-                level_grid   = load_level()
-                status_msg   = "Reloaded"
-                status_timer = 2000
             elif event.key == pygame.K_z:
                 if undo_stack:
                     level_grid   = undo_stack.pop()
@@ -361,6 +408,34 @@ while running:
                 level_grid   = [[0] * COLS for _ in range(ROWS)]
                 status_msg   = "Cleared"
                 status_timer = 1500
+            elif event.key == pygame.K_n:
+                push_undo()
+                level_grid   = new_level()
+                info         = _lm.get_level_info()
+                status_msg   = f"New: Ch.{info.chapter} Pt.{info.part}" if info else "New level"
+                status_timer = 2000
+            elif event.key == pygame.K_PAGEUP:
+                g = nav_level(-1)
+                if g is not None:
+                    push_undo()
+                    level_grid = g
+                    info = _lm.get_level_info()
+                    status_msg   = f"Loaded Ch.{info.chapter} Pt.{info.part}" if info else "Loaded"
+                    status_timer = 2000
+                else:
+                    status_msg = "Already at first level"
+                    status_timer = 1200
+            elif event.key == pygame.K_PAGEDOWN:
+                g = nav_level(1)
+                if g is not None:
+                    push_undo()
+                    level_grid = g
+                    info = _lm.get_level_info()
+                    status_msg   = f"Loaded Ch.{info.chapter} Pt.{info.part}" if info else "Loaded"
+                    status_timer = 2000
+                else:
+                    status_msg = "Already at last level"
+                    status_timer = 1200
 
         elif event.type == pygame.MOUSEBUTTONDOWN:
             if event.button == 4:   # scroll up
@@ -375,6 +450,30 @@ while running:
                 else:
                     cam_y = min(ROWS * TILE_SIZE - CANVAS_H, cam_y + TILE_SIZE * 2)   # 🔥 vertical down
             elif event.button == 1:
+                # Nav buttons in panel header (Prev / Next / New)
+                _btn_y = 84   # matches draw_panel btn_y (approx y after level info block)
+                _prev_r = pygame.Rect(PANEL_X + 4,   _btn_y, 66, 18)
+                _next_r = pygame.Rect(PANEL_X + 74,  _btn_y, 66, 18)
+                _new_r  = pygame.Rect(PANEL_X + 148, _btn_y, 66, 18)
+                if _prev_r.collidepoint(mx, my):
+                    g = nav_level(-1)
+                    if g is not None:
+                        push_undo(); level_grid = g
+                        i2 = _lm.get_level_info()
+                        status_msg = f"Ch.{i2.chapter} Pt.{i2.part}" if i2 else "Loaded"
+                        status_timer = 2000
+                elif _next_r.collidepoint(mx, my):
+                    g = nav_level(1)
+                    if g is not None:
+                        push_undo(); level_grid = g
+                        i2 = _lm.get_level_info()
+                        status_msg = f"Ch.{i2.chapter} Pt.{i2.part}" if i2 else "Loaded"
+                        status_timer = 2000
+                elif _new_r.collidepoint(mx, my):
+                    push_undo(); level_grid = new_level()
+                    i2 = _lm.get_level_info()
+                    status_msg = f"New Ch.{i2.chapter} Pt.{i2.part}" if i2 else "New"
+                    status_timer = 2000
                 tid = palette_tile_at(mx, my)
                 if tid is not None:
                     selected_tile = tid
