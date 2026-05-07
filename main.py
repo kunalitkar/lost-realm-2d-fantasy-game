@@ -73,6 +73,20 @@ DASH_DURATION_MS  = 380
 DASH_COOLDOWN_MS  = 1000
 DASH_DAMAGE       = 15
 
+# ---- Boss -------------------------------------------------------
+BOSS_W, BOSS_H               = 56, 100
+BOSS_SPRITE_W, BOSS_SPRITE_H = 200, 200
+BOSS_SPEED                   = 2.0
+BOSS_DETECT_RANGE            = 520
+BOSS_ATTACK_RANGE            = 75
+BOSS_MAX_HEALTH              = 500
+BOSS_ATTACK_DAMAGE           = 35
+BOSS_ATTACK_COOLDOWN_MS      = 2000
+BOSS_KNOCKBACK_SPEED         = 1.0
+TILE_BOSS_SPAWNER            = 106
+BOSS_NAME                    = "Shadow Lord"
+BOSS_FOLDER                  = f"{ASSETS}/Yamabushi_tengu(BOSS1)"
+
 
 # ------------------------------------------------------------------ #
 #  ANIMATION                                                         #
@@ -525,8 +539,233 @@ class Enemy:
                             self.health, ENEMY_MAX_HEALTH)
 
 
+# ------------------------------------------------------------------ #
+#  BOSS                                                              #
+# ------------------------------------------------------------------ #
+class Boss:
+    IDLE    = "idle"
+    WALK    = "walk"
+    RUN     = "run"
+    ATTACK  = "attack"
+    ATTACK2 = "attack2"
+    ATTACK3 = "attack3"
+    HURT    = "hurt"
+    DEAD    = "dead"
+
+    def __init__(self, x, y):
+        self.rect             = pygame.Rect(x, y, BOSS_W, BOSS_H)
+        self.vx               = 0.0
+        self.vy               = 0.0
+        self.on_ground        = False
+        self.facing_right     = True
+        self.health           = BOSS_MAX_HEALTH
+        self._hurting         = False
+        self._attack_cooldown = 0
+        self._flash_timer     = 0
+        self._kbx             = 0.0
+        self._activated       = False
+        self._phase2          = False
+        self._attack_dealt    = False
+
+        size = (BOSS_SPRITE_W, BOSS_SPRITE_H)
+        f    = BOSS_FOLDER
+        self.anims = {
+            self.IDLE:    Animation(load_strip(f"{f}/Idle.png",     128, 128, size), 140),
+            self.WALK:    Animation(load_strip(f"{f}/Walk.png",     128, 128, size),  90),
+            self.RUN:     Animation(load_strip(f"{f}/Run.png",      128, 128, size),  60),
+            self.ATTACK:  Animation(load_strip(f"{f}/Attack_1.png", 128, 128, size),  80, loop=False),
+            self.ATTACK2: Animation(load_strip(f"{f}/Attack_2.png", 128, 128, size),  75, loop=False),
+            self.ATTACK3: Animation(load_strip(f"{f}/Attack_3.png", 128, 128, size),  70, loop=False),
+            self.HURT:    Animation(load_strip(f"{f}/Hurt.png",     128, 128, size),  80, loop=False),
+            self.DEAD:    Animation(load_strip(f"{f}/Dead.png",     128, 128, size), 110, loop=False),
+        }
+        self.state = self.IDLE
+
+    def set_state(self, new):
+        if self.state == new:
+            return
+        self.state = new
+        self.anims[new].reset()
+
+    def _pick_next_attack(self):
+        if not self._phase2:
+            return self.ATTACK
+        return random.choice([self.ATTACK, self.ATTACK, self.ATTACK2, self.ATTACK3])
+
+    def _pick_state(self, dist):
+        if self.state == self.DEAD:
+            return
+        if self._hurting:
+            if self.anims[self.HURT].done:
+                self._hurting = False
+            else:
+                return
+        if self.state in (self.ATTACK, self.ATTACK2, self.ATTACK3):
+            if self.anims[self.state].done:
+                self._attack_dealt    = False
+                cooldown = int(BOSS_ATTACK_COOLDOWN_MS * (0.65 if self._phase2 else 1.0))
+                self._attack_cooldown = cooldown
+                self.anims[self.state].reset()
+            else:
+                return
+        if dist <= BOSS_ATTACK_RANGE and self._attack_cooldown <= 0:
+            self.set_state(self._pick_next_attack())
+            self._attack_dealt = False
+        elif dist <= BOSS_DETECT_RANGE:
+            self.set_state(self.RUN if self._phase2 else self.WALK)
+        else:
+            self.set_state(self.IDLE)
+
+    def take_hit(self, damage, knockback_dir=0):
+        if self.state == self.DEAD:
+            return False
+        self.health       = max(0, self.health - damage)
+        self._flash_timer = FLASH_DURATION_MS
+        self._kbx         = knockback_dir * BOSS_KNOCKBACK_SPEED
+        if not self._phase2 and self.health <= BOSS_MAX_HEALTH // 2:
+            self._phase2 = True
+        if self.health <= 0:
+            self.set_state(self.DEAD)
+        else:
+            self._hurting = True
+            self.set_state(self.HURT)
+        return True
+
+    @property
+    def is_dead(self):
+        return self.state == self.DEAD and self.anims[self.DEAD].done
+
+    @property
+    def is_attacking(self):
+        return self.state in (self.ATTACK, self.ATTACK2, self.ATTACK3)
+
+    @property
+    def attack_rect(self):
+        r = BOSS_ATTACK_RANGE + 24
+        if self.facing_right:
+            return pygame.Rect(self.rect.right, self.rect.top - 10, r, BOSS_H + 20)
+        return pygame.Rect(self.rect.left - r, self.rect.top - 10, r, BOSS_H + 20)
+
+    def update(self, dt_ms, player_rect, tilemap):
+        if self.is_dead:
+            self.anims[self.DEAD].update(dt_ms)
+            return
+
+        if self._attack_cooldown > 0:
+            self._attack_cooldown -= dt_ms
+        if self._flash_timer > 0:
+            self._flash_timer -= dt_ms
+
+        dx   = player_rect.centerx - self.rect.centerx
+        dist = abs(dx)
+
+        if dist <= BOSS_DETECT_RANGE:
+            self._activated = True
+        if dx > 0:
+            self.facing_right = True
+        elif dx < 0:
+            self.facing_right = False
+
+        if self._activated:
+            self._pick_state(dist)
+
+        speed = BOSS_SPEED * (1.7 if self._phase2 else 1.0)
+        if self.state in (self.WALK, self.RUN):
+            self.vx = speed if dx > 0 else -speed
+        else:
+            self.vx = 0.0
+
+        if abs(self._kbx) > 0.1:
+            self.vx    = self._kbx
+            self._kbx *= 0.70
+        else:
+            self._kbx = 0.0
+
+        self.vy += GRAVITY
+        if self.vy > MAX_FALL:
+            self.vy = MAX_FALL
+
+        self.rect.x += int(self.vx)
+        self._resolve_axis(tilemap, axis_x=True)
+        self.rect.y += int(self.vy) if self.vy <= 0 else max(1, int(self.vy))
+        self.on_ground = False
+        self._resolve_axis(tilemap, axis_x=False)
+
+        self.anims[self.state].update(dt_ms)
+
+    def _resolve_axis(self, tilemap, axis_x):
+        for tile_rect in tilemap.solid_rects_around(self.rect):
+            if not self.rect.colliderect(tile_rect):
+                continue
+            if axis_x:
+                if self.vx > 0:
+                    self.rect.right = tile_rect.left
+                elif self.vx < 0:
+                    self.rect.left = tile_rect.right
+                self.vx = 0
+            else:
+                if self.vy > 0:
+                    self.rect.bottom = tile_rect.top
+                    self.on_ground   = True
+                elif self.vy < 0:
+                    self.rect.top = tile_rect.bottom
+                self.vy = 0
+
+    def draw(self, surf, camera):
+        img = self.anims[self.state].image()
+        if not self.facing_right:
+            img = pygame.transform.flip(img, True, False)
+        draw_x = self.rect.centerx - BOSS_SPRITE_W // 2 - int(camera.x)
+        draw_y = self.rect.bottom  - BOSS_SPRITE_H      - int(camera.y) + 4
+        surf.blit(img, (draw_x, draw_y))
+        if self._flash_timer > 0:
+            flash = img.copy()
+            flash.fill((180, 80, 80), special_flags=pygame.BLEND_ADD)
+            surf.blit(flash, (draw_x, draw_y))
+
+
+def draw_boss_hud(surf, boss, name_font, hp_font):
+    """Cinematic boss health bar at top-center. Call only when boss is alive."""
+    if boss.state == Boss.DEAD:
+        return
+    W      = surf.get_width()
+    bar_w  = 420
+    bar_h  = 22
+    bx     = W // 2 - bar_w // 2
+    by     = 20
+
+    # Panel
+    panel_r = pygame.Rect(bx - 22, by - 32, bar_w + 44, bar_h + 58)
+    panel   = pygame.Surface((panel_r.width, panel_r.height), pygame.SRCALPHA)
+    panel.fill((8, 0, 0, 200))
+    surf.blit(panel, panel_r.topleft)
+    pygame.draw.rect(surf, (150, 30, 30), panel_r, 2, border_radius=8)
+
+    # Boss name
+    phase_suffix = "  [ENRAGED]" if boss._phase2 else ""
+    name_img = name_font.render(BOSS_NAME + phase_suffix, True,
+                                (255, 80, 40) if boss._phase2 else (255, 200, 80))
+    surf.blit(name_img, name_img.get_rect(center=(W // 2, by - 14)))
+
+    # Bar background
+    pygame.draw.rect(surf, (55, 10, 10), (bx, by, bar_w, bar_h), border_radius=5)
+
+    # Bar fill
+    fill_w = int(bar_w * max(0, boss.health) / BOSS_MAX_HEALTH)
+    if fill_w > 0:
+        bar_col = (220, 40, 10) if boss._phase2 else (190, 20, 20)
+        pygame.draw.rect(surf, bar_col, (bx, by, fill_w, bar_h), border_radius=5)
+        pygame.draw.rect(surf, (255, 110, 80), (bx, by, fill_w, 4), border_radius=5)
+
+    # Bar border + HP text
+    pygame.draw.rect(surf, (160, 40, 40), (bx, by, bar_w, bar_h), 2, border_radius=5)
+    hp_img = hp_font.render(f"{boss.health} / {BOSS_MAX_HEALTH}", True, (220, 180, 180))
+    surf.blit(hp_img, hp_img.get_rect(center=(W // 2, by + bar_h // 2)))
+
+
 def extract_spawns(tilemap):
     enemies      = []
+    boss         = None
     player_start = None
     for r in range(tilemap.rows):
         for c in range(tilemap.cols):
@@ -538,7 +777,11 @@ def extract_spawns(tilemap):
                 if player_start is None:
                     player_start = (c * TILE_SIZE, r * TILE_SIZE)
                 tilemap.grid[r][c] = 0
-    return enemies, player_start
+            elif tid == TILE_BOSS_SPAWNER:
+                if boss is None:
+                    boss = Boss(c * TILE_SIZE, r * TILE_SIZE)
+                tilemap.grid[r][c] = 0
+    return enemies, boss, player_start
 
 
 # ------------------------------------------------------------------ #
@@ -857,16 +1100,20 @@ class Game:
         if hasattr(self, "snd_run") and getattr(self, "_run_playing", False):
             self.snd_run.stop()
             self._run_playing = False
-        self.tilemap              = TileMap(self.level_manager.load_level())
-        self.enemies, _start      = extract_spawns(self.tilemap)
-        self.player               = Player(*(_start or (64, 64)))
-        self.camera               = Camera(self.tilemap.pixel_w, self.tilemap.pixel_h)
-        self.damage_texts         = []
-        self._initial_enemy_count = len(self.enemies)
-        self._shake_timer         = 0
-        self._shake_intensity     = 0
+        self.tilemap                 = TileMap(self.level_manager.load_level())
+        self.enemies, self.boss, _start = extract_spawns(self.tilemap)
+        self.player                  = Player(*(_start or (64, 64)))
+        self.camera                  = Camera(self.tilemap.pixel_w, self.tilemap.pixel_h)
+        self.damage_texts            = []
+        self._initial_enemy_count    = len(self.enemies)
+        self._shake_timer            = 0
+        self._shake_intensity        = 0
         self._defeat_played          = False
         self._win_played             = False
+        self._boss_intro_shown       = False
+        self._boss_intro_timer       = 0
+        self._boss_was_dead          = False
+        self._boss_defeated_flash    = 0
         self.timer.reset_timer()
         self._level_complete_time_ms = 0
         self._level_is_new_record    = False
@@ -1012,7 +1259,24 @@ class Game:
         for enemy in self.enemies:
             enemy.update(dt_ms, self.player.rect, self.tilemap)
 
-        # Attack_1 hits enemies — one damage event per attack animation
+        # Boss update + intro cinematic trigger
+        if self.boss:
+            self.boss.update(dt_ms, self.player.rect, self.tilemap)
+            if (self.boss._activated and not self._boss_intro_shown):
+                self._boss_intro_shown = True
+                self._boss_intro_timer = 3200
+                self._shake(6, 500)
+            if self._boss_intro_timer > 0:
+                self._boss_intro_timer -= dt_ms
+            # Track death transition for "BOSS DEFEATED" overlay
+            if self.boss.state == Boss.DEAD and not self._boss_was_dead:
+                self._boss_was_dead       = True
+                self._boss_defeated_flash = 2400
+                self._shake(8, 600)
+            if self._boss_defeated_flash > 0:
+                self._boss_defeated_flash -= dt_ms
+
+        # Attack_1 hits enemies + boss — one damage event per attack animation
         if self.player.attacking and self.player.state == Player.ATTACK and not self.player._attack_dealt:
             ar = self.player.attack_rect
             for enemy in self.enemies:
@@ -1024,9 +1288,17 @@ class Game:
                             DamageText(enemy.rect.centerx, enemy.rect.top - 10,
                                        f"-{PLAYER_ATTACK_DAMAGE}"))
                         self._shake(3, 120)
+            if self.boss and not self.boss.is_dead and ar.colliderect(self.boss.rect):
+                kb_dir = 1 if self.player.facing_right else -1
+                if self.boss.take_hit(PLAYER_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                    self.snd_enemy_hurt.play()
+                    self.damage_texts.append(
+                        DamageText(self.boss.rect.centerx, self.boss.rect.top - 10,
+                                   f"-{PLAYER_ATTACK_DAMAGE}"))
+                    self._shake(4, 150)
             self.player._attack_dealt = True
 
-        # Attack_2 (combo hit) — separate damage gate
+        # Attack_2 (combo hit) — separate damage gate, also hits boss
         if self.player.attacking and self.player.state == Player.ATTACK2 and not self.player._attack2_dealt:
             ar = self.player.attack_rect
             for enemy in self.enemies:
@@ -1038,9 +1310,17 @@ class Game:
                             DamageText(enemy.rect.centerx, enemy.rect.top - 10,
                                        f"-{PLAYER_ATTACK_DAMAGE}", color=(255, 140, 0)))
                         self._shake(4, 140)
+            if self.boss and not self.boss.is_dead and ar.colliderect(self.boss.rect):
+                kb_dir = 1 if self.player.facing_right else -1
+                if self.boss.take_hit(PLAYER_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                    self.snd_enemy_hurt.play()
+                    self.damage_texts.append(
+                        DamageText(self.boss.rect.centerx, self.boss.rect.top - 10,
+                                   f"-{PLAYER_ATTACK_DAMAGE}", color=(255, 140, 0)))
+                    self._shake(5, 160)
             self.player._attack2_dealt = True
 
-        # Dash hits enemies — one damage event per dash (mid-dash collision)
+        # Dash hits enemies + boss — one damage event per dash
         if self.player._dashing and not self.player._dash_dealt:
             for enemy in self.enemies:
                 if self.player.rect.colliderect(enemy.rect):
@@ -1051,6 +1331,14 @@ class Game:
                             DamageText(enemy.rect.centerx, enemy.rect.top - 10,
                                        f"-{DASH_DAMAGE}", color=(100, 200, 255)))
                         self._shake(2, 90)
+            if self.boss and not self.boss.is_dead and self.player.rect.colliderect(self.boss.rect):
+                kb_dir = 1 if self.player.facing_right else -1
+                if self.boss.take_hit(DASH_DAMAGE, knockback_dir=kb_dir):
+                    self.snd_enemy_hurt.play()
+                    self.damage_texts.append(
+                        DamageText(self.boss.rect.centerx, self.boss.rect.top - 10,
+                                   f"-{DASH_DAMAGE}", color=(100, 200, 255)))
+                    self._shake(3, 100)
             self.player._dash_dealt = True
 
         # enemies deal damage to player — gated by per-enemy cooldown
@@ -1066,6 +1354,18 @@ class Game:
                                    f"-{ENEMY_ATTACK_DAMAGE}", color=(255, 200, 50)))
                     self._shake(4, 180)
                 enemy._attack_cooldown = ENEMY_ATTACK_COOLDOWN_MS
+
+        # Boss deals damage to player — one hit per attack swing via _attack_dealt flag
+        if self.boss and not self.boss.is_dead and self.boss.is_attacking:
+            if not self.boss._attack_dealt and self.boss.attack_rect.colliderect(self.player.rect):
+                kb_dir = 1 if self.boss.facing_right else -1
+                if self.player.take_hit(BOSS_ATTACK_DAMAGE, knockback_dir=kb_dir):
+                    self.snd_hurt.play()
+                    self.damage_texts.append(
+                        DamageText(self.player.rect.centerx, self.player.rect.top - 20,
+                                   f"-{BOSS_ATTACK_DAMAGE}", color=(255, 80, 20)))
+                    self._shake(7, 320)
+            self.boss._attack_dealt = True
 
         for txt in self.damage_texts:
             txt.update(dt_ms)
@@ -1087,7 +1387,9 @@ class Game:
                 self.snd_defeat.play()
                 self._defeat_played = True
             self.scene = GameState.GAME_OVER
-        elif self._initial_enemy_count > 0 and len(self.enemies) == 0:
+        elif ((self._initial_enemy_count > 0 or self.boss is not None)
+              and len(self.enemies) == 0
+              and (self.boss is None or self.boss.is_dead)):
             if self.scene != GameState.LEVEL_COMPLETE and not self._win_played:
                 self.snd_win.play()
                 self._win_played = True
@@ -1143,6 +1445,8 @@ class Game:
         self.tilemap.draw(self.screen, self.camera)
         for enemy in self.enemies:
             enemy.draw(self.screen, self.camera)
+        if self.boss:
+            self.boss.draw(self.screen, self.camera)
         self.player.draw(self.screen, self.camera)
 
         for txt in self.damage_texts:
@@ -1160,6 +1464,29 @@ class Game:
             hp_label = self.font.render(f"HP  {self.player.health}", True, (255, 255, 255))
             self.screen.blit(hp_label, (228, HEIGHT - 33))
             self.timer.draw_hud(self.screen, self.med_font)
+
+            # Boss health bar
+            if self.boss and self.boss.state != Boss.DEAD:
+                draw_boss_hud(self.screen, self.boss,
+                              self.menu.small_font, self.menu.small_font)
+
+            # Boss intro banner (fades out over last 800 ms)
+            if self._boss_intro_timer > 0:
+                alpha = min(255, int(255 * min(self._boss_intro_timer / 800, 1.0)))
+                banner = self.menu.overlay_font.render(BOSS_NAME, True, (255, 200, 60))
+                banner.set_alpha(alpha)
+                self.screen.blit(banner, banner.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 70)))
+                sub = self.menu.small_font.render(
+                    "A powerful darkness descends upon you...", True, (200, 140, 200))
+                sub.set_alpha(alpha)
+                self.screen.blit(sub, sub.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 10)))
+
+            # Boss defeated flash
+            if self._boss_defeated_flash > 0:
+                alpha = min(255, int(255 * min(self._boss_defeated_flash / 600, 1.0)))
+                defeated = self.menu.overlay_font.render("BOSS DEFEATED", True, (100, 255, 140))
+                defeated.set_alpha(alpha)
+                self.screen.blit(defeated, defeated.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
 
         if self.scene == GameState.PAUSED:
             self.menu.draw_pause_menu(dt_ms)

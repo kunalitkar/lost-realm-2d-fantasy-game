@@ -44,6 +44,8 @@ TILE_MAP = {
     23: ("large_decor", 0), 24: ("large_decor", 1), 25: ("large_decor", 2),
     # spawner markers 0-1
     26: ("spawners",    0), 27: ("spawners",    1),
+    # boss spawner
+    106: ("boss",      "spawner"),
 }
 
 PALETTE_TILE_SZ = 36
@@ -56,6 +58,8 @@ def load_tiles():
     """Load every tile in TILE_MAP and return (tile_id, label, pal_surf, map_surf) tuples."""
     tiles = []
     for tid, (folder, variant) in sorted(TILE_MAP.items()):
+        if tid == 106:
+            continue  # loaded separately from assets/Objects
         path = f"assets/tiles/{folder}/{variant}.jpg"
         img  = pygame.image.load(path).convert()
         pal  = pygame.transform.scale(img, (PALETTE_TILE_SZ, PALETTE_TILE_SZ))
@@ -71,6 +75,13 @@ _all_tiles  = load_tiles()
 
 # Canvas tile cache: tile_id → 32×32 surface (normal tiles)
 _tile_cache = {tid: map_s for tid, _, _, map_s in _all_tiles}
+
+# Boss spawner tile from objects sheet
+_boss_img  = pygame.image.load("assets/Objects/1 Tiles/Tile_02.png").convert_alpha()
+_boss_pal  = pygame.transform.scale(_boss_img, (PALETTE_TILE_SZ, PALETTE_TILE_SZ))
+_boss_map  = pygame.transform.scale(_boss_img, (TILE_SIZE, TILE_SIZE))
+_all_tiles.append((106, "boss/spawner", _boss_pal, _boss_map))
+_tile_cache[106] = _boss_map
 
 # Oversized decorative tiles: tile_id → (surface, pixel_size)
 _OVERSIZED = {25: TILE_SIZE * 3}
